@@ -1,0 +1,13 @@
+[package]
+name = "bankai"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+lto = true
