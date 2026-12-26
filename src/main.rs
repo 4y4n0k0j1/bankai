@@ -1,3 +1,5 @@
+mod blade;
+mod spectrum;
 mod ui;
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use std::env;
@@ -112,11 +114,14 @@ fn probe(path: &Path) -> Result<(File, MediaKind), BankaiError> {
 fn play(file: File, title: String, format: String) -> Result<(), BankaiError> {
     let source = Decoder::try_from(file)?;
     let total = source.total_duration();
+    let samples = spectrum::shared_buffer();
+    let mut analyzer = spectrum::Analyzer::new(samples.clone(), source.sample_rate().get());
+
     let mut device = DeviceSinkBuilder::open_default_sink()?;
     device.log_on_drop(false);
-
     let player = Player::connect_new(device.mixer());
-    player.append(source);
+    player.append(spectrum::Tap::new(source, samples));
+
     ui::run(
         &player,
         &ui::Track {
@@ -124,6 +129,7 @@ fn play(file: File, title: String, format: String) -> Result<(), BankaiError> {
             format,
             total,
         },
+        &mut analyzer,
     )?;
     Ok(())
 }

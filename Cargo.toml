@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-all"] }
 ratatui = "0.30"
+rustfft = "6"
+base64 = "0.22"
 
 [lints.rust]
 unsafe_code = "forbid"
