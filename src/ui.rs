@@ -25,33 +25,35 @@ const TICK: Duration = Duration::from_millis(33);
 const SEEK_STEP: Duration = Duration::from_secs(5);
 const VOLUME_STEP: f32 = 0.05;
 
+#[derive(Clone, Copy)]
+pub enum Action {
+    Next,
+    Previous,
+    Quit,
+}
+
 pub struct Track {
     pub title: String,
     pub artist: String,
     pub format: String,
+    pub position: String,
     pub cover: Option<Vec<u8>>,
     pub total: Option<Duration>,
 }
 
-pub fn run(player: &Player, track: &Track, analyzer: &mut Analyzer) -> io::Result<()> {
-    let mut terminal = ratatui::try_init()?;
-    let result = event_loop(&mut terminal, player, track, analyzer);
-    ratatui::restore();
-    result
-}
-
-fn event_loop(
+pub fn run(
     terminal: &mut DefaultTerminal,
     player: &Player,
     track: &Track,
     analyzer: &mut Analyzer,
-) -> io::Result<()> {
+) -> io::Result<Action> {
     let mut blade = Blade::new();
     let mut cover = track
         .cover
         .as_deref()
         .filter(|_| blade.enabled)
         .and_then(Cover::from_bytes);
+    let mut action = Action::Next;
 
     while !player.empty() {
         let mut spots = (Rect::default(), Rect::default());
@@ -76,7 +78,8 @@ fn event_loop(
         if event::poll(TICK)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if handle_key(key, player) {
+                    if let Some(chosen) = handle_key(key, player) {
+                        action = chosen;
                         break;
                     }
                 }
@@ -90,14 +93,20 @@ fn event_loop(
             }
         }
     }
+
     art::clear()?;
-    blade.clear()
+    blade.clear()?;
+    Ok(action)
 }
 
-fn handle_key(key: KeyEvent, player: &Player) -> bool {
+fn handle_key(key: KeyEvent, player: &Player) -> Option<Action> {
     match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => return true,
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
+        KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            return Some(Action::Quit);
+        }
+        KeyCode::Char('n') => return Some(Action::Next),
+        KeyCode::Char('p') => return Some(Action::Previous),
         KeyCode::Char(' ') if player.is_paused() => player.play(),
         KeyCode::Char(' ') => player.pause(),
         KeyCode::Right => seek(player, player.get_pos().saturating_add(SEEK_STEP)),
@@ -106,7 +115,7 @@ fn handle_key(key: KeyEvent, player: &Player) -> bool {
         KeyCode::Down => player.set_volume((player.volume() - VOLUME_STEP).max(0.0)),
         _ => {}
     }
-    false
+    None
 }
 
 fn seek(player: &Player, target: Duration) {
@@ -163,11 +172,12 @@ fn draw(
         ..art
     };
 
+    let ash = Style::new().fg(ASH);
     let details = vec![
         Line::default(),
         Line::styled(track.title.as_str(), Style::new().fg(STEEL).bold()),
         Line::styled(track.artist.as_str(), Style::new().fg(STEEL)),
-        Line::styled(track.format.as_str(), Style::new().fg(ASH)),
+        Line::styled(format!("{}  {}", track.format, track.position), ash),
     ];
     frame.render_widget(Paragraph::new(details), text);
 
@@ -189,8 +199,8 @@ fn draw(
     } else {
         "sheathe"
     };
-    let hints = format!("space {action}  ←→ seek  ↑↓ vol {volume}%  q quit");
-    frame.render_widget(Paragraph::new(hints).style(Style::new().fg(ASH)), keys);
+    let hints = format!("space {action}  ←→ seek  ↑↓ vol {volume}%  n/p track  q quit");
+    frame.render_widget(Paragraph::new(hints).style(ash), keys);
 
     let [_, wave] =
         Layout::horizontal([Constraint::Length(HILT_COLS), Constraint::Fill(1)]).areas(spectrum);

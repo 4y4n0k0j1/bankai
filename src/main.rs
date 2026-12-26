@@ -13,9 +13,11 @@ use std::process::ExitCode;
 
 use lofty::file::TaggedFileExt;
 use lofty::tag::Accessor;
-use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+use ratatui::DefaultTerminal;
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 const HEADER_LEN: u64 = 12;
+const MAX_QUEUE: usize = 10_000;
 
 #[derive(Debug, PartialEq)]
 enum MediaKind {
@@ -39,7 +41,7 @@ enum BankaiError {
 impl fmt::Display for BankaiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => write!(f, "usage: bankai <file>"),
+            Self::Usage => write!(f, "usage: bankai <file or folder>..."),
             Self::Io(err) => write!(f, "{err}"),
             Self::NotRegularFile => write!(f, "not a regular file"),
             Self::Unsupported => write!(f, "unsupported format"),
@@ -140,46 +142,132 @@ fn read_tags(file: &mut File) -> Tags {
     }
 }
 
-fn play(file: File, mut track: ui::Track) -> Result<(), BankaiError> {
-    let source = Decoder::try_from(file)?;
-    track.total = source.total_duration();
-    let samples = spectrum::shared_buffer();
-    let mut analyzer = spectrum::Analyzer::new(samples.clone(), source.sample_rate().get());
-
-    let mut device = DeviceSinkBuilder::open_default_sink()?;
-    device.log_on_drop(false);
-    let player = Player::connect_new(device.mixer());
-    player.append(spectrum::Tap::new(source, samples));
-
-    ui::run(&player, &track, &mut analyzer)?;
-    Ok(())
-}
-
 fn display_title(path: &Path) -> String {
     clean(&path.file_stem().unwrap_or_default().to_string_lossy())
 }
 
-fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, BankaiError> {
-    match (args.next(), args.next()) {
-        (Some(path), None) => Ok(PathBuf::from(path)),
-        _ => Err(BankaiError::Usage),
+fn collect_queue(args: impl Iterator<Item = OsString>) -> Result<Vec<PathBuf>, BankaiError> {
+    let mut queue = Vec::new();
+    for path in args.map(PathBuf::from) {
+        if path.is_dir() {
+            let mut files: Vec<PathBuf> = fs::read_dir(&path)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|p| p.is_file())
+                .take(MAX_QUEUE)
+                .collect();
+            files.sort();
+            queue.extend(files);
+        } else {
+            queue.push(path);
+        }
+    }
+    queue.truncate(MAX_QUEUE);
+    if queue.is_empty() {
+        return Err(BankaiError::Usage);
+    }
+    Ok(queue)
+}
+
+fn play_track(
+    terminal: &mut DefaultTerminal,
+    device: &MixerDeviceSink,
+    path: &Path,
+    position: String,
+    paused: bool,
+    volume: &mut f32,
+) -> Result<ui::Action, BankaiError> {
+    let (mut file, kind) = probe(path)?;
+    let tags = read_tags(&mut file);
+    // Reading tags moved the cursor and the decoder needs byte zero
+    file.rewind()?;
+    let source = Decoder::try_from(file)?;
+
+    let track = ui::Track {
+        title: tags.title.unwrap_or_else(|| display_title(path)),
+        artist: tags.artist.unwrap_or_else(|| "unknown artist".into()),
+        format: format!("{kind:?}").to_lowercase(),
+        position,
+        cover: tags.cover,
+        // Read now because the source is moved into the player below
+        total: source.total_duration(),
+    };
+
+    // The tap and the analyser share this buffer to feed the spectrum
+    let samples = spectrum::shared_buffer();
+    let mut analyzer = spectrum::Analyzer::new(samples.clone(), source.sample_rate().get());
+
+    let player = Player::connect_new(device.mixer());
+    player.set_volume(*volume);
+    // Paused before the song is queued so no sound leaks out
+    if paused {
+        player.pause();
+    }
+    player.append(spectrum::Tap::new(source, samples));
+
+    let action = ui::run(terminal, &player, &track, &mut analyzer)?;
+    // Carry the volume over to the next track
+    *volume = player.volume();
+    Ok(action)
+}
+
+fn play_queue(
+    terminal: &mut DefaultTerminal,
+    device: &MixerDeviceSink,
+    queue: &[PathBuf],
+) -> Result<(), BankaiError> {
+    let (mut index, mut volume) = (0, 1.0);
+    let (mut forward, mut paused) = (true, false);
+    let mut failures = 0;
+
+    loop {
+        let position = format!("{}/{}", index + 1, queue.len());
+        match play_track(
+            terminal,
+            device,
+            &queue[index],
+            position,
+            paused,
+            &mut volume,
+        ) {
+            Ok(ui::Action::Quit) => return Ok(()),
+            Ok(action) => {
+                forward = matches!(action, ui::Action::Next);
+                paused = false;
+                failures = 0;
+            }
+            Err(err) => {
+                failures += 1;
+                // Give up when nothing plays, otherwise the loop would spin forever
+                if failures > queue.len() {
+                    return Err(err);
+                }
+            }
+        }
+
+        if forward {
+            // The remainder wraps the last track back to the first
+            index = (index + 1) % queue.len();
+            // Wait sheathed at the top of the playlist
+            paused |= index == 0;
+        } else if index > 0 {
+            index -= 1;
+        } else {
+            // Nothing before the first track, so turn around
+            forward = true;
+        }
     }
 }
 
 fn run() -> Result<(), BankaiError> {
-    let path = parse_args(env::args_os().skip(1))?;
-    let (mut file, kind) = probe(&path)?;
-    let tags = read_tags(&mut file);
-    file.rewind()?;
+    let queue = collect_queue(env::args_os().skip(1))?;
+    let mut device = DeviceSinkBuilder::open_default_sink()?;
+    device.log_on_drop(false);
 
-    let track = ui::Track {
-        title: tags.title.unwrap_or_else(|| display_title(&path)),
-        artist: tags.artist.unwrap_or_else(|| "unknown artist".into()),
-        format: format!("{kind:?}").to_lowercase(),
-        cover: tags.cover,
-        total: None,
-    };
-    play(file, track)
+    let mut terminal = ratatui::try_init()?;
+    let result = play_queue(&mut terminal, &device, &queue);
+    ratatui::restore();
+    result
 }
 
 fn main() -> ExitCode {
