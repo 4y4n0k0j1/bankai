@@ -16,6 +16,25 @@ pub struct Blade {
     sheath: f32,
 }
 
+pub fn send(area: Rect, header: &str, rgba: &[u8]) -> io::Result<()> {
+    let data = STANDARD.encode(rgba);
+    let mut out = io::stdout().lock();
+    queue!(out, MoveTo(area.x, area.y))?;
+
+    let total = data.len().div_ceil(CHUNK);
+    for (i, chunk) in data.as_bytes().chunks(CHUNK).enumerate() {
+        let more = u8::from(i + 1 < total);
+        if i == 0 {
+            write!(out, "\x1b_Ga=T,f=32,p=1,C=1,q=2,{header},m={more};")?;
+        } else {
+            write!(out, "\x1b_Gq=2,m={more};")?;
+        }
+        out.write_all(chunk)?;
+        out.write_all(b"\x1b\\")?;
+    }
+    out.flush()
+}
+
 impl Blade {
     pub fn new() -> Self {
         let kitty = std::env::var("TERM").is_ok_and(|term| term == "xterm-kitty");
@@ -48,26 +67,10 @@ impl Blade {
         if self.drawn == Some((area, played, mouth)) {
             return Ok(());
         }
+        // send the image to the terminal
+        let header = format!("i=1,s={width},v={height}");
+        send(area, &header, &render(width, height, hilt, played, mouth))?;
 
-        let data = STANDARD.encode(render(width, height, hilt, played, mouth));
-        let mut out = io::stdout().lock();
-        queue!(out, MoveTo(area.x, area.y))?;
-
-        let total = data.len().div_ceil(CHUNK);
-        for (i, chunk) in data.as_bytes().chunks(CHUNK).enumerate() {
-            let more = u8::from(i + 1 < total);
-            if i == 0 {
-                write!(
-                    out,
-                    "\x1b_Ga=T,f=32,s={width},v={height},i=1,p=1,C=1,q=2,m={more};"
-                )?;
-            } else {
-                write!(out, "\x1b_Gq=2,m={more};")?;
-            }
-            out.write_all(chunk)?;
-            out.write_all(b"\x1b\\")?;
-        }
-        out.flush()?;
         self.drawn = Some((area, played, mouth));
 
         Ok(())

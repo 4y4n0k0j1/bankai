@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use rodio::Player;
 
+use crate::art::{self, Cover};
 use crate::blade::Blade;
 use crate::spectrum::Analyzer;
 
@@ -26,7 +27,9 @@ const VOLUME_STEP: f32 = 0.05;
 
 pub struct Track {
     pub title: String,
+    pub artist: String,
     pub format: String,
+    pub cover: Option<Vec<u8>>,
     pub total: Option<Duration>,
 }
 
@@ -44,10 +47,29 @@ fn event_loop(
     analyzer: &mut Analyzer,
 ) -> io::Result<()> {
     let mut blade = Blade::new();
+    let mut cover = track
+        .cover
+        .as_deref()
+        .filter(|_| blade.enabled)
+        .and_then(Cover::from_bytes);
 
     while !player.empty() {
-        let mut spot = Rect::default();
-        terminal.draw(|frame| spot = draw(frame, player, track, analyzer, blade.enabled))?;
+        let mut spots = (Rect::default(), Rect::default());
+        terminal.draw(|frame| {
+            spots = draw(
+                frame,
+                player,
+                track,
+                analyzer,
+                blade.enabled,
+                cover.is_some(),
+            )
+        })?;
+        let (spot, art_area) = spots;
+
+        if let Some(cover) = cover.as_mut() {
+            cover.show(art_area)?;
+        }
         let ratio = progress(player.get_pos(), track.total);
         blade.show(spot, HILT_COLS, ratio, player.is_paused())?;
 
@@ -58,11 +80,17 @@ fn event_loop(
                         break;
                     }
                 }
-                Event::Resize(..) => blade.reset(),
+                Event::Resize(..) => {
+                    blade.reset();
+                    if let Some(cover) = cover.as_mut() {
+                        cover.reset();
+                    }
+                }
                 _ => {}
             }
         }
     }
+    art::clear()?;
     blade.clear()
 }
 
@@ -92,7 +120,8 @@ fn draw(
     track: &Track,
     analyzer: &mut Analyzer,
     pixels: bool,
-) -> Rect {
+    has_cover: bool,
+) -> (Rect, Rect) {
     let state = if player.is_paused() {
         " sheathed "
     } else {
@@ -113,7 +142,7 @@ fn draw(
     frame.render_widget(block, area);
 
     let [info, spectrum, blade, times, keys] = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(9),
         Constraint::Fill(1),
         Constraint::Length(if pixels { 3 } else { 1 }),
         Constraint::Length(2),
@@ -122,12 +151,25 @@ fn draw(
     .horizontal_margin(2)
     .areas(inner);
 
+    let [art, _, text] = Layout::horizontal([
+        Constraint::Length(if has_cover { 16 } else { 0 }),
+        Constraint::Length(if has_cover { 2 } else { 0 }),
+        Constraint::Fill(1),
+    ])
+    .areas(info);
+    let art = Rect {
+        y: art.y + 1,
+        height: art.height.saturating_sub(1),
+        ..art
+    };
+
     let details = vec![
         Line::default(),
         Line::styled(track.title.as_str(), Style::new().fg(STEEL).bold()),
+        Line::styled(track.artist.as_str(), Style::new().fg(STEEL)),
         Line::styled(track.format.as_str(), Style::new().fg(ASH)),
     ];
-    frame.render_widget(Paragraph::new(details), info);
+    frame.render_widget(Paragraph::new(details), text);
 
     let position = player.get_pos();
     if !pixels {
@@ -142,7 +184,12 @@ fn draw(
     frame.render_widget(Paragraph::new(total).style(steel).right_aligned(), times);
 
     let volume = (player.volume() * 100.0).round();
-    let hints = format!("space sheathe  ←→ seek  ↑↓ vol {volume}%  q quit");
+    let action = if player.is_paused() {
+        "draw"
+    } else {
+        "sheathe"
+    };
+    let hints = format!("space {action}  ←→ seek  ↑↓ vol {volume}%  q quit");
     frame.render_widget(Paragraph::new(hints).style(Style::new().fg(ASH)), keys);
 
     let [_, wave] =
@@ -150,7 +197,7 @@ fn draw(
     let levels = analyzer.levels(usize::from(wave.width.div_ceil(2)), !player.is_paused());
     draw_spectrum(frame, wave, levels);
 
-    blade
+    (blade, art)
 }
 
 fn draw_spectrum(frame: &mut Frame, area: Rect, levels: &[f32]) {

@@ -8,6 +8,8 @@ rodio = { version = "0.22.2", default-features = false, features = ["playback", 
 ratatui = "0.30"
 rustfft = "6"
 base64 = "0.22"
+lofty = "0.24"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [lints.rust]
 unsafe_code = "forbid"

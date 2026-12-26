@@ -1,7 +1,8 @@
+mod art;
 mod blade;
 mod spectrum;
 mod ui;
-use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -9,7 +10,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-// The length of the longest header we need to read
+
+use lofty::file::TaggedFileExt;
+use lofty::tag::Accessor;
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
+
 const HEADER_LEN: u64 = 12;
 
 #[derive(Debug, PartialEq)]
@@ -30,7 +35,7 @@ enum BankaiError {
     Device(rodio::DeviceSinkError),
     Decode(rodio::decoder::DecoderError),
 }
-// output error messages to stderr
+
 impl fmt::Display for BankaiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -62,7 +67,13 @@ impl From<rodio::decoder::DecoderError> for BankaiError {
     }
 }
 
-// Detects the media kind from the header bytes
+#[derive(Default)]
+struct Tags {
+    title: Option<String>,
+    artist: Option<String>,
+    cover: Option<Vec<u8>>,
+}
+
 fn detect(header: &[u8]) -> Option<MediaKind> {
     match header {
         [b'f', b'L', b'a', b'C', ..] => Some(MediaKind::Flac),
@@ -89,7 +100,7 @@ fn detect(header: &[u8]) -> Option<MediaKind> {
         _ => None,
     }
 }
-// safe opening
+
 fn probe(path: &Path) -> Result<(File, MediaKind), BankaiError> {
     // Checked before opening because opening a FIFO would block forever
     if !fs::metadata(path)?.is_file() {
@@ -110,10 +121,28 @@ fn probe(path: &Path) -> Result<(File, MediaKind), BankaiError> {
     file.rewind()?;
     Ok((file, kind))
 }
-//player
-fn play(file: File, title: String, format: String) -> Result<(), BankaiError> {
+
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+fn read_tags(file: &mut File) -> Tags {
+    let Ok(tagged) = lofty::read_from(file) else {
+        return Tags::default();
+    };
+    let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+        return Tags::default();
+    };
+    Tags {
+        title: tag.title().map(|t| clean(&t)).filter(|t| !t.is_empty()),
+        artist: tag.artist().map(|a| clean(&a)).filter(|a| !a.is_empty()),
+        cover: tag.pictures().first().map(|p| p.data().to_vec()),
+    }
+}
+
+fn play(file: File, mut track: ui::Track) -> Result<(), BankaiError> {
     let source = Decoder::try_from(file)?;
-    let total = source.total_duration();
+    track.total = source.total_duration();
     let samples = spectrum::shared_buffer();
     let mut analyzer = spectrum::Analyzer::new(samples.clone(), source.sample_rate().get());
 
@@ -122,44 +151,14 @@ fn play(file: File, title: String, format: String) -> Result<(), BankaiError> {
     let player = Player::connect_new(device.mixer());
     player.append(spectrum::Tap::new(source, samples));
 
-    ui::run(
-        &player,
-        &ui::Track {
-            title,
-            format,
-            total,
-        },
-        &mut analyzer,
-    )?;
+    ui::run(&player, &track, &mut analyzer)?;
     Ok(())
 }
 
 fn display_title(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect()
+    clean(&path.file_stem().unwrap_or_default().to_string_lossy())
 }
 
-fn run() -> Result<(), BankaiError> {
-    let path = parse_args(env::args_os().skip(1))?;
-    let (file, kind) = probe(&path)?;
-    let format = format!("{kind:?}").to_lowercase();
-    play(file, display_title(&path), format)
-}
-/*fn play(file: File) -> Result<(), BankaiError> {
-    let source = Decoder::try_from(file)?;
-    let mut device = DeviceSinkBuilder::open_default_sink()?;
-    device.log_on_drop(false);
-
-    let player = Player::connect_new(device.mixer());
-    player.append(source);
-    player.sleep_until_end();
-    Ok(())
-}*/
-// entry point
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, BankaiError> {
     match (args.next(), args.next()) {
         (Some(path), None) => Ok(PathBuf::from(path)),
@@ -167,12 +166,21 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, Banka
     }
 }
 
-/*fn run() -> Result<(), BankaiError> {
+fn run() -> Result<(), BankaiError> {
     let path = parse_args(env::args_os().skip(1))?;
-    let (file, kind) = probe(&path)?;
-    println!("playing {path:?} ({kind:?})");
-    play(file)
-}*/
+    let (mut file, kind) = probe(&path)?;
+    let tags = read_tags(&mut file);
+    file.rewind()?;
+
+    let track = ui::Track {
+        title: tags.title.unwrap_or_else(|| display_title(&path)),
+        artist: tags.artist.unwrap_or_else(|| "unknown artist".into()),
+        format: format!("{kind:?}").to_lowercase(),
+        cover: tags.cover,
+        total: None,
+    };
+    play(file, track)
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -184,7 +192,6 @@ fn main() -> ExitCode {
     }
 }
 
-// Tests
 #[cfg(test)]
 mod tests {
     use super::*;
