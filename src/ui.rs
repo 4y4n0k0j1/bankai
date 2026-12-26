@@ -8,6 +8,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use rodio::Player;
+use souvlaki::{MediaControlEvent, SeekDirection};
+
+use crate::media::Media;
 
 use crate::art::{self, Cover};
 use crate::blade::Blade;
@@ -46,6 +49,7 @@ pub fn run(
     player: &Player,
     track: &Track,
     analyzer: &mut Analyzer,
+    media: &mut Option<Media>,
 ) -> io::Result<Action> {
     let mut blade = Blade::new();
     let mut cover = track
@@ -55,7 +59,12 @@ pub fn run(
         .and_then(Cover::from_bytes);
     let mut action = Action::Next;
 
-    while !player.empty() {
+    if let Some(media) = media.as_mut() {
+        media.announce(&track.title, &track.artist, track.total);
+    }
+
+    // Labelled so the inner event loop can leave both loops
+    'playing: while !player.empty() {
         let mut spots = (Rect::default(), Rect::default());
         terminal.draw(|frame| {
             spots = draw(
@@ -74,6 +83,16 @@ pub fn run(
         }
         let ratio = progress(player.get_pos(), track.total);
         blade.show(spot, HILT_COLS, ratio, player.is_paused())?;
+
+        if let Some(media) = media.as_mut() {
+            media.update(player.is_paused(), player.get_pos());
+            while let Some(event) = media.next_event() {
+                if let Some(chosen) = handle_media(event, player) {
+                    action = chosen;
+                    break 'playing;
+                }
+            }
+        }
 
         if event::poll(TICK)? {
             match event::read()? {
@@ -98,7 +117,6 @@ pub fn run(
     blade.clear()?;
     Ok(action)
 }
-
 fn handle_key(key: KeyEvent, player: &Player) -> Option<Action> {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
@@ -113,6 +131,28 @@ fn handle_key(key: KeyEvent, player: &Player) -> Option<Action> {
         KeyCode::Left => seek(player, player.get_pos().saturating_sub(SEEK_STEP)),
         KeyCode::Up => player.set_volume((player.volume() + VOLUME_STEP).min(1.0)),
         KeyCode::Down => player.set_volume((player.volume() - VOLUME_STEP).max(0.0)),
+        _ => {}
+    }
+    None
+}
+
+fn handle_media(event: MediaControlEvent, player: &Player) -> Option<Action> {
+    match event {
+        MediaControlEvent::Play => player.play(),
+        MediaControlEvent::Pause | MediaControlEvent::Stop => player.pause(),
+        MediaControlEvent::Toggle if player.is_paused() => player.play(),
+        MediaControlEvent::Toggle => player.pause(),
+        MediaControlEvent::Next => return Some(Action::Next),
+        MediaControlEvent::Previous => return Some(Action::Previous),
+        MediaControlEvent::Quit => return Some(Action::Quit),
+        MediaControlEvent::Seek(SeekDirection::Forward) => {
+            seek(player, player.get_pos().saturating_add(SEEK_STEP));
+        }
+        MediaControlEvent::Seek(SeekDirection::Backward) => {
+            seek(player, player.get_pos().saturating_sub(SEEK_STEP));
+        }
+        MediaControlEvent::SetPosition(position) => seek(player, position.0),
+        // Anything else, like opening a URI, is ignored on purpose
         _ => {}
     }
     None

@@ -1,5 +1,6 @@
 mod art;
 mod blade;
+mod media;
 mod spectrum;
 mod ui;
 
@@ -176,6 +177,7 @@ fn play_track(
     position: String,
     paused: bool,
     volume: &mut f32,
+    media: &mut Option<media::Media>,
 ) -> Result<ui::Action, BankaiError> {
     let (mut file, kind) = probe(path)?;
     let tags = read_tags(&mut file);
@@ -205,7 +207,7 @@ fn play_track(
     }
     player.append(spectrum::Tap::new(source, samples));
 
-    let action = ui::run(terminal, &player, &track, &mut analyzer)?;
+    let action = ui::run(terminal, &player, &track, &mut analyzer, media)?;
     // Carry the volume over to the next track
     *volume = player.volume();
     Ok(action)
@@ -219,6 +221,8 @@ fn play_queue(
     let (mut index, mut volume) = (0, 1.0);
     let (mut forward, mut paused) = (true, false);
     let mut failures = 0;
+    // Created once so the player stays on the bus between tracks
+    let mut media = media::Media::new();
 
     loop {
         let position = format!("{}/{}", index + 1, queue.len());
@@ -229,6 +233,7 @@ fn play_queue(
             position,
             paused,
             &mut volume,
+            &mut media,
         ) {
             Ok(ui::Action::Quit) => return Ok(()),
             Ok(action) => {
