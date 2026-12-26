@@ -1,6 +1,7 @@
 mod art;
 mod blade;
 mod media;
+mod sandbox;
 mod spectrum;
 mod ui;
 
@@ -8,6 +9,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,6 +18,8 @@ use lofty::file::TaggedFileExt;
 use lofty::tag::Accessor;
 use ratatui::DefaultTerminal;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+
+use ui::{Action, Repeat};
 
 const HEADER_LEN: u64 = 12;
 const MAX_QUEUE: usize = 10_000;
@@ -37,6 +41,7 @@ enum BankaiError {
     Unsupported,
     Device(rodio::DeviceSinkError),
     Decode(rodio::decoder::DecoderError),
+    Sandbox(landlock::RulesetError),
 }
 
 impl fmt::Display for BankaiError {
@@ -48,6 +53,7 @@ impl fmt::Display for BankaiError {
             Self::Unsupported => write!(f, "unsupported format"),
             Self::Device(err) => write!(f, "audio device: {err}"),
             Self::Decode(err) => write!(f, "decode: {err}"),
+            Self::Sandbox(err) => write!(f, "sandbox: {err}"),
         }
     }
 }
@@ -70,11 +76,25 @@ impl From<rodio::decoder::DecoderError> for BankaiError {
     }
 }
 
+impl From<landlock::RulesetError> for BankaiError {
+    fn from(err: landlock::RulesetError) -> Self {
+        Self::Sandbox(err)
+    }
+}
+
 #[derive(Default)]
 struct Tags {
     title: Option<String>,
     artist: Option<String>,
     cover: Option<Vec<u8>>,
+}
+
+// Everything that lives longer than one track
+struct Session {
+    device: MixerDeviceSink,
+    media: Option<media::Media>,
+    volume: f32,
+    modes: ui::Modes,
 }
 
 fn detect(header: &[u8]) -> Option<MediaKind> {
@@ -97,6 +117,7 @@ fn detect(header: &[u8]) -> Option<MediaKind> {
         ] => Some(MediaKind::Wav),
         [b'O', b'g', b'g', b'S', ..] => Some(MediaKind::Ogg),
         [b'I', b'D', b'3', ..] => Some(MediaKind::Mp3),
+        // Bare MPEG layer III frame, masked so AAC doesn't match
         [0xFF, b, ..] if b & 0xE6 == 0xE2 => Some(MediaKind::Mp3),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => Some(MediaKind::Mp4),
         [0x1A, 0x45, 0xDF, 0xA3, ..] => Some(MediaKind::Matroska),
@@ -125,6 +146,7 @@ fn probe(path: &Path) -> Result<(File, MediaKind), BankaiError> {
     Ok((file, kind))
 }
 
+// Strips terminal control codes and caps the length
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
@@ -170,15 +192,53 @@ fn collect_queue(args: impl Iterator<Item = OsString>) -> Result<Vec<PathBuf>, B
     Ok(queue)
 }
 
+// Fisher-Yates driven by a small xorshift generator, fine for music but not for secrets
+fn shuffle(items: &mut [usize], seed: u64) {
+    // Xorshift gets stuck on zero
+    let mut state = seed | 1;
+    for i in (1..items.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state % (i as u64 + 1)) as usize;
+        items.swap(i, j);
+    }
+}
+
+// Rebuilds the play order and returns where the current song now sits
+fn reorder(order: &mut [usize], at: usize, shuffled: bool) -> usize {
+    let current = order[at];
+    if shuffled {
+        // The current song stays first so it isn't played twice
+        order.swap(0, at);
+        let seed = RandomState::new().build_hasher().finish();
+        shuffle(&mut order[1..], seed);
+        0
+    } else {
+        order.sort_unstable();
+        // Sorted again, so a song's position equals its index
+        current
+    }
+}
+
+// Where to go after a track, and whether to wait sheathed there
+fn step(at: usize, len: usize, action: Action, repeat: Repeat) -> (usize, bool) {
+    match action {
+        // Repeat one only applies when the song ends by itself
+        Action::Finished if repeat == Repeat::One => (at, false),
+        Action::Previous => (at.saturating_sub(1), false),
+        _ if at + 1 < len => (at + 1, false),
+        _ => (0, repeat != Repeat::All),
+    }
+}
+
 fn play_track(
     terminal: &mut DefaultTerminal,
-    device: &MixerDeviceSink,
+    session: &mut Session,
     path: &Path,
     position: String,
     paused: bool,
-    volume: &mut f32,
-    media: &mut Option<media::Media>,
-) -> Result<ui::Action, BankaiError> {
+) -> Result<Action, BankaiError> {
     let (mut file, kind) = probe(path)?;
     let tags = read_tags(&mut file);
     // Reading tags moved the cursor and the decoder needs byte zero
@@ -199,47 +259,46 @@ fn play_track(
     let samples = spectrum::shared_buffer();
     let mut analyzer = spectrum::Analyzer::new(samples.clone(), source.sample_rate().get());
 
-    let player = Player::connect_new(device.mixer());
-    player.set_volume(*volume);
+    let player = Player::connect_new(session.device.mixer());
+    player.set_volume(session.volume);
     // Paused before the song is queued so no sound leaks out
     if paused {
         player.pause();
     }
     player.append(spectrum::Tap::new(source, samples));
 
-    let action = ui::run(terminal, &player, &track, &mut analyzer, media)?;
-    // Carry the volume over to the next track
-    *volume = player.volume();
+    let action = ui::run(
+        terminal,
+        &player,
+        &track,
+        &mut analyzer,
+        &mut session.media,
+        &mut session.modes,
+    )?;
+    session.volume = player.volume();
     Ok(action)
 }
 
 fn play_queue(
     terminal: &mut DefaultTerminal,
-    device: &MixerDeviceSink,
+    session: &mut Session,
     queue: &[PathBuf],
 ) -> Result<(), BankaiError> {
-    let (mut index, mut volume) = (0, 1.0);
+    // Shuffling rearranges these indices and leaves the queue itself alone
+    let mut order: Vec<usize> = (0..queue.len()).collect();
+    let (mut at, mut shuffled) = (0, false);
     let (mut forward, mut paused) = (true, false);
     let mut failures = 0;
-    // Created once so the player stays on the bus between tracks
-    let mut media = media::Media::new();
 
     loop {
-        let position = format!("{}/{}", index + 1, queue.len());
-        match play_track(
-            terminal,
-            device,
-            &queue[index],
-            position,
-            paused,
-            &mut volume,
-            &mut media,
-        ) {
-            Ok(ui::Action::Quit) => return Ok(()),
+        let position = format!("{}/{}", at + 1, queue.len());
+        let action = match play_track(terminal, session, &queue[order[at]], position, paused) {
+            Ok(Action::Quit) => return Ok(()),
             Ok(action) => {
-                forward = matches!(action, ui::Action::Next);
+                forward = action != Action::Previous;
                 paused = false;
                 failures = 0;
+                action
             }
             Err(err) => {
                 failures += 1;
@@ -247,30 +306,50 @@ fn play_queue(
                 if failures > queue.len() {
                     return Err(err);
                 }
+                // Nothing before the first track, so turn around
+                if at == 0 {
+                    forward = true;
+                }
+                // Skip the broken file in the direction of travel
+                if forward {
+                    Action::Next
+                } else {
+                    Action::Previous
+                }
             }
+        };
+
+        // Apply a shuffle toggle before choosing the next song
+        if shuffled != session.modes.shuffle {
+            shuffled = session.modes.shuffle;
+            at = reorder(&mut order, at, shuffled);
         }
 
-        if forward {
-            // The remainder wraps the last track back to the first
-            index = (index + 1) % queue.len();
-            // Wait sheathed at the top of the playlist
-            paused |= index == 0;
-        } else if index > 0 {
-            index -= 1;
-        } else {
-            // Nothing before the first track, so turn around
-            forward = true;
-        }
+        let (next, wait) = step(at, queue.len(), action, session.modes.repeat);
+        at = next;
+        paused |= wait;
     }
 }
 
 fn run() -> Result<(), BankaiError> {
     let queue = collect_queue(env::args_os().skip(1))?;
+
+    // Must come before the audio and D-Bus threads start, so they inherit it
+    if !sandbox::lock(&queue)? {
+        eprintln!("bankai: this kernel has no Landlock, running unsandboxed");
+    }
+
     let mut device = DeviceSinkBuilder::open_default_sink()?;
     device.log_on_drop(false);
+    let mut session = Session {
+        device,
+        media: media::Media::new(),
+        volume: 1.0,
+        modes: ui::Modes::default(),
+    };
 
     let mut terminal = ratatui::try_init()?;
-    let result = play_queue(&mut terminal, &device, &queue);
+    let result = play_queue(&mut terminal, &mut session, &queue);
     ratatui::restore();
     result
 }
@@ -302,5 +381,21 @@ mod tests {
     #[test]
     fn rejects_aac_posing_as_mp3() {
         assert_eq!(detect(&[0xFF, 0xF1]), None);
+    }
+
+    #[test]
+    fn shuffle_keeps_every_song() {
+        let mut items: Vec<usize> = (0..50).collect();
+        shuffle(&mut items, 42);
+        items.sort_unstable();
+        assert_eq!(items, (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn repeat_decides_what_happens_at_the_end() {
+        assert_eq!(step(2, 3, Action::Finished, Repeat::Off), (0, true));
+        assert_eq!(step(2, 3, Action::Finished, Repeat::All), (0, false));
+        assert_eq!(step(1, 3, Action::Finished, Repeat::One), (1, false));
+        assert_eq!(step(1, 3, Action::Next, Repeat::One), (2, false));
     }
 }

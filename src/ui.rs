@@ -10,10 +10,9 @@ use ratatui::{DefaultTerminal, Frame};
 use rodio::Player;
 use souvlaki::{MediaControlEvent, SeekDirection};
 
-use crate::media::Media;
-
 use crate::art::{self, Cover};
 use crate::blade::Blade;
+use crate::media::Media;
 use crate::spectrum::Analyzer;
 
 const STEEL: Color = Color::Rgb(0xC9, 0xD1, 0xD9);
@@ -28,11 +27,45 @@ const TICK: Duration = Duration::from_millis(33);
 const SEEK_STEP: Duration = Duration::from_secs(5);
 const VOLUME_STEP: f32 = 0.05;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
+    // The song ended by itself, which repeat one treats differently from Next
+    Finished,
     Next,
     Previous,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl Repeat {
+    fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Modes {
+    pub shuffle: bool,
+    pub repeat: Repeat,
 }
 
 pub struct Track {
@@ -50,6 +83,7 @@ pub fn run(
     track: &Track,
     analyzer: &mut Analyzer,
     media: &mut Option<Media>,
+    modes: &mut Modes,
 ) -> io::Result<Action> {
     let mut blade = Blade::new();
     let mut cover = track
@@ -57,7 +91,7 @@ pub fn run(
         .as_deref()
         .filter(|_| blade.enabled)
         .and_then(Cover::from_bytes);
-    let mut action = Action::Next;
+    let mut action = Action::Finished;
 
     if let Some(media) = media.as_mut() {
         media.announce(&track.title, &track.artist, track.total);
@@ -67,14 +101,16 @@ pub fn run(
     'playing: while !player.empty() {
         let mut spots = (Rect::default(), Rect::default());
         terminal.draw(|frame| {
+            let has_cover = cover.is_some();
             spots = draw(
                 frame,
                 player,
                 track,
                 analyzer,
                 blade.enabled,
-                cover.is_some(),
-            )
+                has_cover,
+                modes,
+            );
         })?;
         let (spot, art_area) = spots;
 
@@ -97,7 +133,7 @@ pub fn run(
         if event::poll(TICK)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if let Some(chosen) = handle_key(key, player) {
+                    if let Some(chosen) = handle_key(key, player, modes) {
                         action = chosen;
                         break;
                     }
@@ -117,14 +153,18 @@ pub fn run(
     blade.clear()?;
     Ok(action)
 }
-fn handle_key(key: KeyEvent, player: &Player) -> Option<Action> {
+
+fn handle_key(key: KeyEvent, player: &Player, modes: &mut Modes) -> Option<Action> {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
+        // Raw mode swallows the usual interrupt, so handle it here
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             return Some(Action::Quit);
         }
         KeyCode::Char('n') => return Some(Action::Next),
         KeyCode::Char('p') => return Some(Action::Previous),
+        KeyCode::Char('s') => modes.shuffle = !modes.shuffle,
+        KeyCode::Char('r') => modes.repeat = modes.repeat.cycle(),
         KeyCode::Char(' ') if player.is_paused() => player.play(),
         KeyCode::Char(' ') => player.pause(),
         KeyCode::Right => seek(player, player.get_pos().saturating_add(SEEK_STEP)),
@@ -163,6 +203,7 @@ fn seek(player: &Player, target: Duration) {
     let _ = player.try_seek(target);
 }
 
+// Returns the areas where the blade and cover images belong
 fn draw(
     frame: &mut Frame,
     player: &Player,
@@ -170,6 +211,7 @@ fn draw(
     analyzer: &mut Analyzer,
     pixels: bool,
     has_cover: bool,
+    modes: &Modes,
 ) -> (Rect, Rect) {
     let state = if player.is_paused() {
         " sheathed "
@@ -193,6 +235,7 @@ fn draw(
     let [info, spectrum, blade, times, keys] = Layout::vertical([
         Constraint::Length(9),
         Constraint::Fill(1),
+        // The pixel katana needs three rows, the text one needs one
         Constraint::Length(if pixels { 3 } else { 1 }),
         Constraint::Length(2),
         Constraint::Length(1),
@@ -206,6 +249,7 @@ fn draw(
         Constraint::Fill(1),
     ])
     .areas(info);
+    // Lines the cover up with the title
     let art = Rect {
         y: art.y + 1,
         height: art.height.saturating_sub(1),
@@ -213,11 +257,18 @@ fn draw(
     };
 
     let ash = Style::new().fg(ASH);
+    let shuffle = if modes.shuffle { "on" } else { "off" };
+    let status = format!(
+        "{}  {}  shuffle {shuffle}  repeat {}",
+        track.format,
+        track.position,
+        modes.repeat.label()
+    );
     let details = vec![
         Line::default(),
         Line::styled(track.title.as_str(), Style::new().fg(STEEL).bold()),
         Line::styled(track.artist.as_str(), Style::new().fg(STEEL)),
-        Line::styled(format!("{}  {}", track.format, track.position), ash),
+        Line::styled(status, ash),
     ];
     frame.render_widget(Paragraph::new(details), text);
 
@@ -239,11 +290,15 @@ fn draw(
     } else {
         "sheathe"
     };
-    let hints = format!("space {action}  ←→ seek  ↑↓ vol {volume}%  n/p track  q quit");
+    let hints = format!(
+        "space {action}  ←→ seek  ↑↓ vol {volume}%  n/p track  s shuffle  r repeat  q quit"
+    );
     frame.render_widget(Paragraph::new(hints).style(ash), keys);
 
+    // Start the spectrum after the handle
     let [_, wave] =
         Layout::horizontal([Constraint::Length(HILT_COLS), Constraint::Fill(1)]).areas(spectrum);
+    // One bar per two columns leaves a gap between bars
     let levels = analyzer.levels(usize::from(wave.width.div_ceil(2)), !player.is_paused());
     draw_spectrum(frame, wave, levels);
 
@@ -256,11 +311,13 @@ fn draw_spectrum(frame: &mut Frame, area: Rect, levels: &[f32]) {
     let columns = (area.left()..area.right()).step_by(2);
 
     for (i, (x, level)) in columns.zip(levels).enumerate() {
+        // Thirds of the width are bass, middle and treble
         let color = match i * 3 / levels.len() {
             0 => STRAW,
             1 => PURPLE,
             _ => BLUE,
         };
+        // Height counted in eighths of a cell
         let filled = (level * f32::from(rows) * 8.0).round() as u16;
 
         for row in 0..rows {
@@ -281,7 +338,9 @@ fn progress(position: Duration, total: Option<Duration>) -> f64 {
         .map_or(0.0, |t| (position.as_secs_f64() / t.as_secs_f64()).min(1.0))
 }
 
+// Text fallback for terminals that can't show pixels
 fn blade_line(width: usize, ratio: f64) -> Line<'static> {
+    // Room left after the hilt, guard, marker and tip
     let length = width.saturating_sub(HILT.chars().count() + 3);
     let played = (length as f64 * ratio).round() as usize;
 
