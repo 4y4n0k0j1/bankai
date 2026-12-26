@@ -4,6 +4,7 @@ mod media;
 mod sandbox;
 mod spectrum;
 mod ui;
+mod video;
 
 use std::env;
 use std::ffi::OsString;
@@ -17,6 +18,10 @@ use std::process::ExitCode;
 use lofty::file::TaggedFileExt;
 use lofty::tag::Accessor;
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 use ui::{Action, Repeat};
@@ -95,6 +100,7 @@ struct Session {
     media: Option<media::Media>,
     volume: f32,
     modes: ui::Modes,
+    hide_blade: bool,
 }
 
 fn detect(header: &[u8]) -> Option<MediaKind> {
@@ -240,6 +246,14 @@ fn play_track(
     paused: bool,
 ) -> Result<Action, BankaiError> {
     let (mut file, kind) = probe(path)?;
+
+    // These containers can hold video or plain audio, so ask ffprobe
+    if matches!(kind, MediaKind::Mp4 | MediaKind::Matroska) {
+        if let Some(info) = video::inspect(path) {
+            return Ok(video::run(terminal, session, path, &info, paused)?);
+        }
+    }
+
     let tags = read_tags(&mut file);
     // Reading tags moved the cursor and the decoder needs byte zero
     file.rewind()?;
@@ -334,7 +348,7 @@ fn play_queue(
 fn run() -> Result<(), BankaiError> {
     let queue = collect_queue(env::args_os().skip(1))?;
 
-    // Must come before the audio and D-Bus threads start, so they inherit it
+    // Must come before any thread or ffmpeg process starts, so they inherit it
     if !sandbox::lock(&queue)? {
         eprintln!("bankai: this kernel has no Landlock, running unsandboxed");
     }
@@ -346,10 +360,17 @@ fn run() -> Result<(), BankaiError> {
         media: media::Media::new(),
         volume: 1.0,
         modes: ui::Modes::default(),
+        hide_blade: false,
     };
 
     let mut terminal = ratatui::try_init()?;
+    // Lets the terminal report Ctrl+Shift combinations properly
+    let _ = execute!(
+        io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let result = play_queue(&mut terminal, &mut session, &queue);
+    let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     ratatui::restore();
     result
 }
