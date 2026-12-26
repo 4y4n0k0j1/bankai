@@ -1,4 +1,5 @@
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+mod ui;
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -108,7 +109,41 @@ fn probe(path: &Path) -> Result<(File, MediaKind), BankaiError> {
     Ok((file, kind))
 }
 //player
-fn play(file: File) -> Result<(), BankaiError> {
+fn play(file: File, title: String, format: String) -> Result<(), BankaiError> {
+    let source = Decoder::try_from(file)?;
+    let total = source.total_duration();
+    let mut device = DeviceSinkBuilder::open_default_sink()?;
+    device.log_on_drop(false);
+
+    let player = Player::connect_new(device.mixer());
+    player.append(source);
+    ui::run(
+        &player,
+        &ui::Track {
+            title,
+            format,
+            total,
+        },
+    )?;
+    Ok(())
+}
+
+fn display_title(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+fn run() -> Result<(), BankaiError> {
+    let path = parse_args(env::args_os().skip(1))?;
+    let (file, kind) = probe(&path)?;
+    let format = format!("{kind:?}").to_lowercase();
+    play(file, display_title(&path), format)
+}
+/*fn play(file: File) -> Result<(), BankaiError> {
     let source = Decoder::try_from(file)?;
     let mut device = DeviceSinkBuilder::open_default_sink()?;
     device.log_on_drop(false);
@@ -117,7 +152,7 @@ fn play(file: File) -> Result<(), BankaiError> {
     player.append(source);
     player.sleep_until_end();
     Ok(())
-}
+}*/
 // entry point
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, BankaiError> {
     match (args.next(), args.next()) {
@@ -126,12 +161,12 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<PathBuf, Banka
     }
 }
 
-fn run() -> Result<(), BankaiError> {
+/*fn run() -> Result<(), BankaiError> {
     let path = parse_args(env::args_os().skip(1))?;
     let (file, kind) = probe(&path)?;
     println!("playing {path:?} ({kind:?})");
     play(file)
-}
+}*/
 
 fn main() -> ExitCode {
     match run() {
