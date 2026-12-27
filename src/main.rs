@@ -4,6 +4,7 @@ mod browser;
 mod lyrics;
 mod media;
 mod picker;
+mod playlists;
 mod sandbox;
 mod spectrum;
 mod ui;
@@ -31,7 +32,6 @@ use ui::{Action, Repeat};
 
 const HEADER_LEN: u64 = 12;
 const MAX_QUEUE: usize = 10_000;
-const MAX_LYRICS: u64 = 256 * 1024;
 
 #[derive(Debug, PartialEq)]
 enum MediaKind {
@@ -182,14 +182,6 @@ fn read_tags(file: &mut File) -> Tags {
     }
 }
 
-// A .lrc file with the same name as the song
-fn sidecar_lyrics(path: &Path) -> Option<String> {
-    let file = path.with_extension("lrc");
-    let meta = fs::metadata(&file).ok()?;
-    // Regular and small, so a pipe or a huge file can't stall the player
-    (meta.is_file() && meta.len() <= MAX_LYRICS).then(|| fs::read_to_string(file).ok())?
-}
-
 fn display_title(path: &Path) -> String {
     clean(&path.file_stem().unwrap_or_default().to_string_lossy())
 }
@@ -275,9 +267,18 @@ fn play_track(
     // Reading tags moved the cursor and the decoder needs byte zero
     file.rewind()?;
     let source = Decoder::try_from(file)?;
+    // Read now because the source is moved into the player below
+    let total = source.total_duration();
 
-    // Your own .lrc file wins over whatever is in the tags
-    let words = sidecar_lyrics(path).or(tags.lyrics).unwrap_or_default();
+    // Looks on disk first, then downloads in the background
+    let song = lyrics::Song {
+        title: tags.title.clone(),
+        artist: tags.artist.clone(),
+        album: tags.album.clone(),
+        duration: total,
+    };
+    let words = lyrics::Lyrics::find(path, tags.lyrics, song);
+
     let track = ui::Track {
         title: tags.title.unwrap_or_else(|| display_title(path)),
         artist: tags.artist.unwrap_or_else(|| "unknown artist".into()),
@@ -285,9 +286,8 @@ fn play_track(
         format: format!("{kind:?}").to_lowercase(),
         position,
         cover: tags.cover,
-        lyrics: lyrics::Lyrics::parse(&words),
-        // Read now because the source is moved into the player below
-        total: source.total_duration(),
+        lyrics: words,
+        total,
     };
 
     // The tap and the analyser share this buffer to feed the spectrum
@@ -328,6 +328,8 @@ fn play_queue(
 
     while at < queue.len() {
         let position = format!("{}/{}", at + 1, queue.len());
+        // The side panel needs the list in order to save it
+        session.modes.picker.set_queue(queue);
         let result = play_track(terminal, session, &queue[order[at]], position, paused);
 
         // Songs picked in the side panel join the end of the queue
@@ -391,6 +393,8 @@ fn app(
             if let Err(err) = play_queue(terminal, session, &mut queue, start) {
                 browser.status = err.to_string();
             }
+            // Kept in memory until you save it or close Bankai
+            browser.set_current(queue);
         }
         next = browser.run(terminal)?;
         if next.is_none() {

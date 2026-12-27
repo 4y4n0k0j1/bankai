@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use landlock::{
-    ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
-    RulesetStatus, path_beneath_rules,
+    ABI, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    RulesetError, RulesetStatus, path_beneath_rules,
 };
 
 // Returns false when the kernel can't enforce any of it
@@ -12,11 +12,22 @@ pub fn lock(media: &[PathBuf], config: &Path) -> Result<bool, RulesetError> {
     let abi = ABI::V5;
     let home = PathBuf::from(env::var_os("HOME").unwrap_or_default());
 
-    let mut readable: Vec<PathBuf> = ["/usr", "/etc", "/proc", "/sys", "/mnt", "/media"]
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    readable.push("/run/media".into());
+    let mut readable: Vec<PathBuf> = [
+        "/usr",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/mnt",
+        "/media",
+        "/run/media",
+        // Where /etc/resolv.conf really lives, needed to look up names
+        "/run/netconfig",
+        "/run/NetworkManager",
+        "/run/systemd/resolve",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
     for extra in [
         ".asoundrc",
         ".config/alsa",
@@ -42,9 +53,8 @@ pub fn lock(media: &[PathBuf], config: &Path) -> Result<bool, RulesetError> {
     let devices = ["/dev/tty", "/dev/snd", "/dev/null", "/dev/urandom"];
     let device_access = AccessFs::from_read(abi) | AccessFs::WriteFile | AccessFs::IoctlDev;
 
-    let status = Ruleset::default()
+    let mut rules = Ruleset::default()
         .handle_access(AccessFs::from_all(abi))?
-        // Handled with no allow rules, so all TCP is denied
         .handle_access(AccessNet::from_all(abi))?
         .create()?
         // Home can be listed, which isn't the same as reading its files
@@ -52,9 +62,14 @@ pub fn lock(media: &[PathBuf], config: &Path) -> Result<bool, RulesetError> {
         .add_rules(path_beneath_rules(readable, AccessFs::from_read(abi)))?
         .add_rules(path_beneath_rules(devices, device_access))?
         .add_rules(path_beneath_rules(["/dev/shm"], AccessFs::from_all(abi)))?
-        .add_rules(path_beneath_rules([config], AccessFs::from_all(abi)))?
-        .restrict_self()?;
+        .add_rules(path_beneath_rules([config], AccessFs::from_all(abi)))?;
 
+    // HTTPS is the only way out, and offline mode doesn't even get that
+    if env::var_os("BANKAI_OFFLINE").is_none() {
+        rules = rules.add_rule(NetPort::new(443, AccessNet::ConnectTcp))?;
+    }
+
+    let status = rules.restrict_self()?;
     Ok(status.ruleset != RulesetStatus::NotEnforced)
 }
 

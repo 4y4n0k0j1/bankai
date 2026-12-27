@@ -2,7 +2,6 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -17,6 +16,7 @@ use ratatui::widgets::{Block, BorderType, List, ListState, Paragraph, Tabs, Wrap
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::art::{self, Cover};
+use crate::playlists;
 
 const STEEL: Color = Color::Rgb(0xC9, 0xD1, 0xD9);
 const STRAW: Color = Color::Rgb(0xD6, 0xB2, 0x5E);
@@ -64,6 +64,19 @@ struct Preview {
     cover: Option<Cover>,
 }
 
+// The songs of one opened playlist, where no name means the unsaved one
+struct View {
+    name: Option<String>,
+    files: Vec<Entry>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Off,
+    Search,
+    Name,
+}
+
 enum Outcome {
     Quit,
     Play(Vec<PathBuf>, usize),
@@ -75,13 +88,19 @@ pub struct Browser {
     files: Vec<Entry>,
     // Search results replace the folder listing while present
     results: Option<Vec<Entry>>,
-    playlist: Vec<Entry>,
     stars: Vec<Entry>,
+    // The list of playlists, where an empty path is the unsaved one
+    overview: Vec<Entry>,
+    view: Option<View>,
+    // The temporary playlist, which only lives in memory
+    queue: Vec<PathBuf>,
     lists: [ListState; 3],
-    query: String,
-    typing: bool,
+    input: Input,
+    text: String,
     preview: Preview,
-    previewed: Option<PathBuf>,
+    previewed: Option<(usize, PathBuf)>,
+    // A playlist waiting for a second d before it is deleted
+    confirm: Option<String>,
     pub status: String,
 }
 
@@ -108,6 +127,10 @@ fn is_hidden(path: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
+fn first_row() -> ListState {
+    ListState::default().with_selected(Some(0))
+}
+
 // Folders first, then by name
 fn list_dir(dir: &Path) -> Vec<Entry> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -123,29 +146,8 @@ fn list_dir(dir: &Path) -> Vec<Entry> {
     paths.into_iter().map(Entry::new).collect()
 }
 
-fn load_list(path: &Path) -> Vec<Entry> {
-    fs::read(path)
-        .unwrap_or_default()
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| Entry::new(PathBuf::from(OsString::from_vec(line.to_vec()))))
-        .collect()
-}
-
-fn save_list(path: &Path, entries: &[Entry]) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    for entry in entries {
-        let name = entry.path.as_os_str().as_bytes();
-        // A newline in a name would split into two entries
-        if !name.contains(&b'\n') {
-            bytes.extend_from_slice(name);
-            bytes.push(b'\n');
-        }
-    }
-    // Write aside then rename, so a crash can't leave half a file
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, path)
+fn paths_of(entries: &[Entry]) -> Vec<PathBuf> {
+    entries.iter().map(|e| e.path.clone()).collect()
 }
 
 // One frame from a second into the video
@@ -248,20 +250,57 @@ fn load_preview(path: &Path) -> Preview {
 impl Browser {
     pub fn new() -> Self {
         let dir = home();
-        let first = || ListState::default().with_selected(Some(0));
-        Self {
+        let stars = playlists::read_paths(&config_dir().join("stars"));
+        let mut browser = Self {
             tab: FIND,
             files: list_dir(&dir),
             dir,
             results: None,
-            playlist: load_list(&config_dir().join("playlist")),
-            stars: load_list(&config_dir().join("stars")),
-            lists: [first(), first(), first()],
-            query: String::new(),
-            typing: false,
+            stars: stars.into_iter().map(Entry::new).collect(),
+            overview: Vec::new(),
+            view: None,
+            queue: Vec::new(),
+            lists: [first_row(), first_row(), first_row()],
+            input: Input::Off,
+            text: String::new(),
             preview: Preview::default(),
             previewed: None,
+            confirm: None,
             status: String::new(),
+        };
+        browser.refresh_overview();
+        browser
+    }
+
+    // Keeps what was just played, so it can still be saved
+    pub fn set_current(&mut self, queue: Vec<PathBuf>) {
+        self.queue = queue;
+        self.view = None;
+        self.preview = Preview::default();
+        self.previewed = None;
+        self.refresh_overview();
+    }
+
+    fn refresh_overview(&mut self) {
+        let mut overview = Vec::new();
+        if !self.queue.is_empty() {
+            overview.push(Entry {
+                path: PathBuf::new(),
+                label: format!("● current, not saved ({})", self.queue.len()),
+            });
+        }
+        overview.extend(playlists::list().into_iter().map(|name| Entry {
+            label: format!("≡ {name}"),
+            path: name.into(),
+        }));
+        self.overview = overview;
+    }
+
+    fn songs_of(&self, playlist: &Path) -> Vec<PathBuf> {
+        if playlist.as_os_str().is_empty() {
+            self.queue.clone()
+        } else {
+            playlists::load(&playlist.to_string_lossy())
         }
     }
 
@@ -307,18 +346,32 @@ impl Browser {
     }
 
     fn refresh_preview(&mut self) -> io::Result<()> {
-        let current = self.current().map(|entry| entry.path.clone());
-        if current != self.previewed {
-            art::clear()?;
-            self.preview = current.as_deref().map(load_preview).unwrap_or_default();
-            self.previewed = current;
+        let current = self.current().map(|e| (self.tab, e.path.clone()));
+        if current == self.previewed {
+            return Ok(());
         }
+        art::clear()?;
+        self.preview = match &current {
+            // A playlist previews as the songs inside it
+            Some((PLAYLIST, path)) if self.view.is_none() => {
+                let songs = self.songs_of(path);
+                let mut lines = vec![format!("{} songs", songs.len())];
+                lines.extend(songs.into_iter().take(40).map(|p| Entry::new(p).label));
+                Preview { lines, cover: None }
+            }
+            Some((_, path)) => load_preview(path),
+            None => Preview::default(),
+        };
+        self.previewed = current;
         Ok(())
     }
 
     fn items(&self) -> &[Entry] {
         match self.tab {
-            PLAYLIST => &self.playlist,
+            PLAYLIST => self
+                .view
+                .as_ref()
+                .map_or(self.overview.as_slice(), |v| v.files.as_slice()),
             STARRED => &self.stars,
             _ => self.results.as_deref().unwrap_or(&self.files),
         }
@@ -333,12 +386,12 @@ impl Browser {
         self.dir = dir;
         self.results = None;
         self.tab = FIND;
-        self.lists[FIND] = ListState::default().with_selected(Some(0));
+        self.lists[FIND] = first_row();
     }
 
     // Walks below the current folder without following symlinks
     fn search(&mut self) {
-        let wanted = self.query.to_lowercase();
+        let wanted = self.text.to_lowercase();
         let mut stack = vec![(self.dir.clone(), 0)];
         let (mut found, mut visits) = (Vec::new(), 0);
 
@@ -372,76 +425,111 @@ impl Browser {
         found.sort();
         self.status = format!("{} found, backspace to go back", found.len());
         self.results = Some(found.into_iter().map(Entry::new).collect());
-        self.lists[FIND] = ListState::default().with_selected(Some(0));
+        self.lists[FIND] = first_row();
     }
 
     fn activate(&mut self) -> Option<Outcome> {
+        let index = self.lists[self.tab].selected()?;
         let path = self.current()?.path.clone();
-        if path.is_dir() {
-            self.open(path);
+
+        if self.tab == PLAYLIST {
+            // Inside a playlist, the whole list plays from the chosen song
+            if let Some(view) = &self.view {
+                return Some(Outcome::Play(paths_of(&view.files), index));
+            }
+            let name = (!path.as_os_str().is_empty()).then(|| path.to_string_lossy().into_owned());
+            let files = self.songs_of(&path).into_iter().map(Entry::new).collect();
+            self.view = Some(View { name, files });
+            self.lists[PLAYLIST] = first_row();
             return None;
         }
-        // Everything playable in this list becomes the queue
-        let queue: Vec<PathBuf> = self
-            .items()
-            .iter()
-            .filter(|e| is_media(&e.path))
-            .map(|e| e.path.clone())
-            .collect();
-        match queue.iter().position(|p| *p == path) {
-            Some(start) => Some(Outcome::Play(queue, start)),
-            None => {
-                self.status = "not a media file".into();
-                None
-            }
+
+        if path.is_dir() {
+            self.open(path);
+            None
+        } else if is_media(&path) {
+            // A fresh temporary playlist holding just this file
+            Some(Outcome::Play(vec![path], 0))
+        } else {
+            self.status = "not a media file".into();
+            None
         }
     }
 
-    fn save(&mut self) {
-        let dir = config_dir();
-        let saved = save_list(&dir.join("playlist"), &self.playlist)
-            .and_then(|()| save_list(&dir.join("stars"), &self.stars));
-        if let Err(err) = saved {
-            self.status = format!("could not save: {err}");
-        }
-    }
-
-    fn add_to_playlist(&mut self) {
+    // Adds to the temporary playlist without playing
+    fn add(&mut self) {
         let Some(path) = self.current().map(|e| e.path.clone()) else {
             return;
         };
         // A folder adds all the media directly inside it
-        let paths: Vec<PathBuf> = if path.is_dir() {
-            list_dir(&path).into_iter().map(|e| e.path).collect()
+        let paths = if path.is_dir() {
+            paths_of(&list_dir(&path))
         } else {
             vec![path]
         };
-        let mut added = 0;
+        let before = self.queue.len();
         for path in paths {
-            let known = self.playlist.iter().any(|e| e.path == path);
-            if is_media(&path) && !known && self.playlist.len() < MAX_ENTRIES {
-                self.playlist.push(Entry::new(path));
-                added += 1;
+            if is_media(&path) && !self.queue.contains(&path) && self.queue.len() < MAX_ENTRIES {
+                self.queue.push(path);
             }
         }
-        self.status = format!("added {added}");
-        self.save();
+        self.status = format!("added {}", self.queue.len() - before);
+        self.refresh_overview();
     }
 
-    fn remove(&mut self) {
+    fn save_stars(&mut self) {
+        let file = config_dir().join("stars");
+        if let Err(err) = playlists::write_paths(&file, &paths_of(&self.stars)) {
+            self.status = format!("could not save: {err}");
+        }
+    }
+
+    // Removes list entries only, never files from your disk
+    fn remove(&mut self, confirm: Option<String>) {
         let Some(index) = self.lists[self.tab].selected() else {
             return;
         };
-        let list = match self.tab {
-            PLAYLIST => &mut self.playlist,
-            STARRED => &mut self.stars,
-            // Nothing is ever deleted from disk
-            _ => return,
-        };
-        if index < list.len() {
-            list.remove(index);
-            self.save();
+        if self.tab == STARRED && index < self.stars.len() {
+            self.stars.remove(index);
+            self.save_stars();
+            return;
         }
+        if self.tab != PLAYLIST {
+            return;
+        }
+
+        if let Some(view) = self.view.as_mut() {
+            if index >= view.files.len() {
+                return;
+            }
+            view.files.remove(index);
+            let songs = paths_of(&view.files);
+            match &view.name {
+                Some(name) => {
+                    if let Err(err) = playlists::save(name, &songs) {
+                        self.status = format!("could not save: {err}");
+                    }
+                }
+                None => self.queue = songs,
+            }
+        } else {
+            let Some(path) = self.current().map(|e| e.path.clone()) else {
+                return;
+            };
+            let name = path.to_string_lossy().into_owned();
+            if name.is_empty() {
+                self.queue.clear();
+            } else if confirm.as_ref() == Some(&name) {
+                if let Err(err) = playlists::delete(&name) {
+                    self.status = format!("could not delete: {err}");
+                }
+            } else {
+                self.status = format!("press d again to delete {name}");
+                self.confirm = Some(name);
+            }
+        }
+        self.previewed = None;
+        self.refresh_overview();
     }
 
     fn toggle_star(&mut self) {
@@ -456,29 +544,45 @@ impl Browser {
             self.stars.push(Entry::new(target));
             self.status = "starred".into();
         }
-        self.save();
+        self.save_stars();
+    }
+
+    // Keys while typing a search or a playlist name
+    fn type_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Enter => {
+                let finished = self.input;
+                self.input = Input::Off;
+                if finished == Input::Search {
+                    self.search();
+                } else {
+                    self.status = match playlists::save(&self.text, &self.queue) {
+                        Ok(name) => format!("saved as {name}"),
+                        Err(err) => format!("not saved: {err}"),
+                    };
+                    self.refresh_overview();
+                }
+            }
+            KeyCode::Esc => self.input = Input::Off,
+            KeyCode::Backspace => {
+                self.text.pop();
+            }
+            KeyCode::Char(c) if self.text.len() < 60 => self.text.push(c),
+            _ => {}
+        }
     }
 
     fn key(&mut self, key: KeyEvent) -> Option<Outcome> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Outcome::Quit);
         }
-        if self.typing {
-            match key.code {
-                KeyCode::Enter => {
-                    self.typing = false;
-                    self.search();
-                }
-                KeyCode::Esc => self.typing = false,
-                KeyCode::Backspace => {
-                    self.query.pop();
-                }
-                KeyCode::Char(c) if self.query.len() < 100 => self.query.push(c),
-                _ => {}
-            }
+        if self.input != Input::Off {
+            self.type_key(key.code);
             return None;
         }
 
+        // Any other key cancels a pending delete
+        let confirm = self.confirm.take();
         self.status.clear();
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Some(Outcome::Quit),
@@ -489,6 +593,11 @@ impl Browser {
             KeyCode::Up | KeyCode::Char('k') => self.lists[self.tab].select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.lists[self.tab].select_next(),
             KeyCode::Enter | KeyCode::Right => return self.activate(),
+            KeyCode::Backspace | KeyCode::Left if self.tab == PLAYLIST => {
+                self.view = None;
+                self.lists[PLAYLIST] = first_row();
+                self.refresh_overview();
+            }
             KeyCode::Backspace | KeyCode::Left if self.tab == FIND => {
                 if self.results.take().is_none() {
                     if let Some(parent) = self.dir.parent() {
@@ -496,13 +605,20 @@ impl Browser {
                     }
                 }
             }
-            KeyCode::Char('a') => self.add_to_playlist(),
-            KeyCode::Char('d') => self.remove(),
+            KeyCode::Char('a') => self.add(),
+            KeyCode::Char('d') => self.remove(confirm),
             KeyCode::Char('s') => self.toggle_star(),
+            KeyCode::Char('w') if self.queue.is_empty() => {
+                self.status = "nothing to save yet".into();
+            }
+            KeyCode::Char('w') => {
+                self.input = Input::Name;
+                self.text.clear();
+            }
             KeyCode::Char('/') => {
                 self.tab = FIND;
-                self.typing = true;
-                self.query.clear();
+                self.input = Input::Search;
+                self.text.clear();
             }
             _ => {}
         }
@@ -561,12 +677,15 @@ impl Browser {
             tabs,
         );
 
-        let heading = if self.typing {
-            format!("search: {}_", self.query)
-        } else if !self.status.is_empty() {
-            self.status.clone()
-        } else {
-            crate::clean(&self.dir.to_string_lossy())
+        let heading = match self.input {
+            Input::Search => format!("search: {}_", self.text),
+            Input::Name => format!("playlist name: {}_", self.text),
+            Input::Off if !self.status.is_empty() => self.status.clone(),
+            Input::Off => match (self.tab, &self.view) {
+                (PLAYLIST, Some(view)) => view.name.clone().unwrap_or_else(|| "current".into()),
+                (PLAYLIST, None) => "your playlists".into(),
+                _ => crate::clean(&self.dir.to_string_lossy()),
+            },
         };
         frame.render_widget(
             Paragraph::new(heading).style(Style::new().fg(ASH)),
@@ -583,7 +702,11 @@ impl Browser {
             .highlight_symbol("▌ ");
         frame.render_stateful_widget(widget, list, &mut self.lists[self.tab]);
 
-        let keys = "enter open  ← back  / search  a add  d remove  s star  tab switch  q quit";
+        let keys = match self.tab {
+            PLAYLIST => "enter open/play  ← back  d remove or delete  w save current  q quit",
+            STARRED => "enter open  d unstar  tab switch  q quit",
+            _ => "enter play  ← up  / search  a add to current  s star  w save  q quit",
+        };
         frame.render_widget(Paragraph::new(keys).style(Style::new().fg(ASH)), help);
 
         art

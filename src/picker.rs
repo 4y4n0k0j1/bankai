@@ -9,6 +9,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, List, ListState, Paragraph};
 
+use crate::playlists;
+
 const STEEL: Color = Color::Rgb(0xC9, 0xD1, 0xD9);
 const STRAW: Color = Color::Rgb(0xD6, 0xB2, 0x5E);
 const ASH: Color = Color::Rgb(0x5C, 0x63, 0x70);
@@ -28,9 +30,13 @@ pub struct Picker {
     dir: PathBuf,
     entries: Vec<Entry>,
     list: ListState,
-    // Songs waiting to join the queue
+    // The current playlist, copied here so it can be saved
+    queue: Vec<PathBuf>,
+    // Songs waiting to join the playlist
     added: Vec<PathBuf>,
-    count: usize,
+    // Holds the name while you type it
+    naming: Option<String>,
+    note: String,
 }
 
 fn is_media(path: &Path) -> bool {
@@ -74,9 +80,14 @@ impl Picker {
 
     pub fn toggle(&mut self) {
         self.open = !self.open;
+        self.note.clear();
         if self.open && self.dir.as_os_str().is_empty() {
             self.enter(env::var_os("HOME").map_or_else(|| "/".into(), PathBuf::from));
         }
+    }
+
+    pub fn set_queue(&mut self, queue: &[PathBuf]) {
+        self.queue = queue.to_vec();
     }
 
     // Hands over the new songs and empties the waiting list
@@ -91,14 +102,37 @@ impl Picker {
     }
 
     fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        for path in paths.into_iter().take(MAX_ENTRIES) {
-            self.added.push(path);
-            self.count += 1;
-        }
+        self.added.extend(paths.into_iter().take(MAX_ENTRIES));
+        self.note = "added".into();
+    }
+
+    fn save(&mut self, name: &str) {
+        let songs: Vec<PathBuf> = self.queue.iter().chain(&self.added).cloned().collect();
+        self.note = match playlists::save(name, &songs) {
+            Ok(name) => format!("saved as {name}"),
+            Err(err) => format!("not saved: {err}"),
+        };
     }
 
     // Returns true when the key was meant for the panel
     pub fn key(&mut self, code: KeyCode) -> bool {
+        // While naming, every key is text
+        if let Some(name) = self.naming.as_mut() {
+            match code {
+                KeyCode::Enter => {
+                    let name = self.naming.take().unwrap_or_default();
+                    self.save(&name);
+                }
+                KeyCode::Esc => self.naming = None,
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c) if name.len() < 60 => name.push(c),
+                _ => {}
+            }
+            return true;
+        }
+
         let selected = self
             .list
             .selected()
@@ -107,6 +141,7 @@ impl Picker {
 
         match code {
             KeyCode::Tab | KeyCode::Esc | KeyCode::Char('q') => self.open = false,
+            KeyCode::Char('w') => self.naming = Some(String::new()),
             KeyCode::Up | KeyCode::Char('k') => self.list.select_previous(),
             KeyCode::Down | KeyCode::Char('j') => self.list.select_next(),
             KeyCode::Left | KeyCode::Backspace => {
@@ -142,10 +177,15 @@ impl Picker {
         frame.render_widget(block, area);
 
         let [head, list] =
-            Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(inner);
+            Layout::vertical([Constraint::Length(4), Constraint::Fill(1)]).areas(inner);
+        let prompt = match &self.naming {
+            Some(name) => format!("name: {name}_"),
+            None if self.note.is_empty() => "w saves this playlist".into(),
+            None => self.note.clone(),
+        };
         let title = format!(
-            " add to queue, {} added\n {}",
-            self.count,
+            " playlist: {} songs\n {prompt}\n {}",
+            self.queue.len() + self.added.len(),
             crate::clean(&self.dir.to_string_lossy())
         );
         frame.render_widget(Paragraph::new(title).style(Style::new().fg(ASH)), head);

@@ -1,3 +1,5 @@
+mod icons;
+
 use std::io;
 use std::time::Duration;
 
@@ -16,6 +18,7 @@ use crate::lyrics::Lyrics;
 use crate::media::Media;
 use crate::picker::Picker;
 use crate::spectrum::Analyzer;
+use icons::{ICON_COLS, ICON_ROWS, Icon, Icons, Spot};
 
 const STEEL: Color = Color::Rgb(0xC9, 0xD1, 0xD9);
 const STRAW: Color = Color::Rgb(0xD6, 0xB2, 0x5E);
@@ -29,6 +32,8 @@ const COVER_COLS: u16 = 24;
 const COVER_ROWS: u16 = 12;
 // Spectrum height when lyrics share the space
 const WAVE_ROWS: u16 = 10;
+// Empty columns between two buttons
+const BUTTON_GAP: u16 = 3;
 const TICK: Duration = Duration::from_millis(33);
 const SEEK_STEP: Duration = Duration::from_secs(5);
 const VOLUME_STEP: f32 = 0.05;
@@ -58,14 +63,6 @@ impl Repeat {
             Self::One => Self::Off,
         }
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::All => "all",
-            Self::One => "one",
-        }
-    }
 }
 
 // Settings that carry over from one track to the next
@@ -74,6 +71,8 @@ pub struct Modes {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub picker: Picker,
+    // The volume to return to, set only while muted
+    muted: Option<f32>,
 }
 
 pub struct Track {
@@ -87,6 +86,14 @@ pub struct Track {
     pub total: Option<Duration>,
 }
 
+// Where the pictures belong after the text is drawn
+#[derive(Default)]
+struct Spots {
+    blade: Rect,
+    art: Rect,
+    icons: Vec<Spot>,
+}
+
 pub fn run(
     terminal: &mut DefaultTerminal,
     player: &Player,
@@ -96,6 +103,7 @@ pub fn run(
     modes: &mut Modes,
 ) -> io::Result<Action> {
     let mut blade = Blade::new();
+    let mut icons = Icons::default();
     let mut cover = track
         .cover
         .as_deref()
@@ -109,7 +117,7 @@ pub fn run(
 
     // Labelled so the inner event loop can leave both loops
     'playing: while !player.empty() {
-        let mut spots = (Rect::default(), Rect::default());
+        let mut spots = Spots::default();
         terminal.draw(|frame| {
             let has_cover = cover.is_some();
             spots = draw(
@@ -122,13 +130,13 @@ pub fn run(
                 modes,
             );
         })?;
-        let (spot, art_area) = spots;
 
         if let Some(cover) = cover.as_mut() {
-            cover.show(art_area)?;
+            cover.show(spots.art)?;
         }
+        icons.show(&spots.icons)?;
         let ratio = progress(player.get_pos(), track.total);
-        blade.show(spot, HILT_COLS, ratio, player.is_paused())?;
+        blade.show(spots.blade, HILT_COLS, ratio, player.is_paused())?;
 
         if let Some(media) = media.as_mut() {
             media.update(player.is_paused(), player.get_pos());
@@ -150,6 +158,7 @@ pub fn run(
                 }
                 Event::Resize(..) => {
                     blade.reset();
+                    icons.reset();
                     if let Some(cover) = cover.as_mut() {
                         cover.reset();
                     }
@@ -160,8 +169,27 @@ pub fn run(
     }
 
     art::clear()?;
+    icons.clear()?;
     blade.clear()?;
     Ok(action)
+}
+
+fn toggle_mute(player: &Player, modes: &mut Modes) {
+    match modes.muted.take() {
+        Some(volume) => player.set_volume(volume),
+        None => {
+            modes.muted = Some(player.volume());
+            player.set_volume(0.0);
+        }
+    }
+}
+
+// Changing the volume while muted starts from where you left it
+fn change_volume(player: &Player, modes: &mut Modes, step: f32) {
+    if let Some(volume) = modes.muted.take() {
+        player.set_volume(volume);
+    }
+    player.set_volume((player.volume() + step).clamp(0.0, 1.0));
 }
 
 fn handle_key(key: KeyEvent, player: &Player, modes: &mut Modes) -> Option<Action> {
@@ -180,12 +208,13 @@ fn handle_key(key: KeyEvent, player: &Player, modes: &mut Modes) -> Option<Actio
         KeyCode::Tab => modes.picker.toggle(),
         KeyCode::Char('s') => modes.shuffle = !modes.shuffle,
         KeyCode::Char('r') => modes.repeat = modes.repeat.cycle(),
+        KeyCode::Char('m') => toggle_mute(player, modes),
         KeyCode::Char(' ') if player.is_paused() => player.play(),
         KeyCode::Char(' ') => player.pause(),
         KeyCode::Right => seek(player, player.get_pos().saturating_add(SEEK_STEP)),
         KeyCode::Left => seek(player, player.get_pos().saturating_sub(SEEK_STEP)),
-        KeyCode::Up => player.set_volume((player.volume() + VOLUME_STEP).min(1.0)),
-        KeyCode::Down => player.set_volume((player.volume() - VOLUME_STEP).max(0.0)),
+        KeyCode::Up => change_volume(player, modes, VOLUME_STEP),
+        KeyCode::Down => change_volume(player, modes, -VOLUME_STEP),
         _ => {}
     }
     None
@@ -218,7 +247,79 @@ fn seek(player: &Player, target: Duration) {
     let _ = player.try_seek(target);
 }
 
-// Returns the areas where the blade and cover images belong
+// Each button's picture, key, and whether it shows bright
+fn buttons(player: &Player, modes: &Modes) -> [(Icon, String, bool); 9] {
+    let volume = (player.volume() * 100.0).round();
+    // Shows what space will do next
+    let play = if player.is_paused() {
+        Icon::Play
+    } else {
+        Icon::Pause
+    };
+    let repeat = if modes.repeat == Repeat::One {
+        Icon::RepeatOnce
+    } else {
+        Icon::Repeat
+    };
+    [
+        (Icon::Previous, "p".into(), true),
+        (play, "space".into(), true),
+        (Icon::Next, "n".into(), true),
+        (Icon::Shuffle, "s".into(), modes.shuffle),
+        (repeat, "r".into(), modes.repeat != Repeat::Off),
+        (Icon::VolumeDown, "↓".into(), true),
+        (Icon::VolumeUp, format!("↑ {volume}%"), true),
+        (Icon::Mute, "m".into(), modes.muted.is_some()),
+        (Icon::Back, "q".into(), true),
+    ]
+}
+
+// Lays buttons left to right and stops when the row is full
+fn place(row: Rect, label_widths: &[u16]) -> Vec<Rect> {
+    let mut x = row.x;
+    let mut cells = Vec::new();
+    for &label in label_widths {
+        let width = ICON_COLS + 1 + label;
+        if x + width > row.right() {
+            break;
+        }
+        cells.push(Rect::new(x, row.y, width, row.height));
+        x += width + BUTTON_GAP;
+    }
+    cells
+}
+
+// Draws the key names and returns where their icons go
+fn draw_buttons(frame: &mut Frame, row: Rect, player: &Player, modes: &Modes) -> Vec<Spot> {
+    if row.height < ICON_ROWS {
+        return Vec::new();
+    }
+    let buttons = buttons(player, modes);
+    let widths: Vec<u16> = buttons
+        .iter()
+        .map(|(_, key, _)| key.chars().count() as u16)
+        .collect();
+
+    place(row, &widths)
+        .into_iter()
+        .zip(buttons)
+        .map(|(cell, (icon, key, lit))| {
+            let text = Rect::new(
+                cell.x + ICON_COLS + 1,
+                cell.y,
+                cell.width - ICON_COLS - 1,
+                1,
+            );
+            frame.render_widget(Paragraph::new(key).style(Style::new().fg(STEEL)), text);
+            Spot {
+                icon,
+                area: Rect::new(cell.x, cell.y, ICON_COLS, ICON_ROWS),
+                lit,
+            }
+        })
+        .collect()
+}
+
 fn draw(
     frame: &mut Frame,
     player: &Player,
@@ -227,7 +328,7 @@ fn draw(
     pixels: bool,
     has_cover: bool,
     modes: &mut Modes,
-) -> (Rect, Rect) {
+) -> Spots {
     let state = if player.is_paused() {
         " sheathed "
     } else {
@@ -258,7 +359,8 @@ fn draw(
         // The pixel katana needs three rows, the text one needs one
         Constraint::Length(if pixels { 3 } else { 1 }),
         Constraint::Length(2),
-        Constraint::Length(1),
+        // Icons are two rows tall
+        Constraint::Length(if pixels { ICON_ROWS } else { 1 }),
     ])
     .horizontal_margin(2)
     .areas(main);
@@ -278,19 +380,12 @@ fn draw(
 
     let ash = Style::new().fg(ASH);
     let steel = Style::new().fg(STEEL);
-    let shuffle = if modes.shuffle { "on" } else { "off" };
-    let status = format!(
-        "{}  {}  shuffle {shuffle}  repeat {}",
-        track.format,
-        track.position,
-        modes.repeat.label()
-    );
     let details = vec![
         Line::default(),
         Line::styled(track.title.as_str(), steel.bold()),
         Line::styled(track.artist.as_str(), steel),
         Line::styled(track.album.as_str(), ash),
-        Line::styled(status, ash),
+        Line::styled(format!("{}  {}", track.format, track.position), ash),
     ];
     frame.render_widget(Paragraph::new(details), text);
 
@@ -317,20 +412,26 @@ fn draw(
     frame.render_widget(Paragraph::new(clock(position)).style(steel), times);
     frame.render_widget(Paragraph::new(total).style(steel).right_aligned(), times);
 
-    let volume = (player.volume() * 100.0).round();
-    let action = if player.is_paused() {
-        "draw"
+    // The second line of the clock row carries the panel's keys
+    let help = if modes.picker.is_open() {
+        "enter add  ← up  a add folder  w save  tab close"
     } else {
-        "sheathe"
+        "tab files  ←→ seek"
     };
-    let hints = if modes.picker.is_open() {
-        "enter add  ← up  a add folder  space pause  n/p track  tab close".to_string()
+    let help_line = Rect {
+        y: times.y + 1,
+        height: times.height.saturating_sub(1),
+        ..times
+    };
+    frame.render_widget(Paragraph::new(help).style(ash).centered(), help_line);
+
+    let icons = if pixels {
+        draw_buttons(frame, keys, player, modes)
     } else {
-        format!(
-            "space {action}  tab files  ←→ seek  ↑↓ vol {volume}%  n/p  s shuffle  r repeat  q back"
-        )
+        let text = "space play  p/n track  s shuffle  r repeat  m mute  q back";
+        frame.render_widget(Paragraph::new(text).style(ash), keys);
+        Vec::new()
     };
-    frame.render_widget(Paragraph::new(hints).style(ash), keys);
 
     // Start the spectrum after the handle
     let [_, wave] =
@@ -343,7 +444,7 @@ fn draw(
         modes.picker.draw(frame, panel);
     }
 
-    (blade, art)
+    Spots { blade, art, icons }
 }
 
 fn draw_spectrum(frame: &mut Frame, area: Rect, levels: &[f32]) {
@@ -409,5 +510,13 @@ mod tests {
         for ratio in [0.0, 0.5, 1.0] {
             assert_eq!(blade_line(60, ratio).width(), 60);
         }
+    }
+
+    #[test]
+    fn buttons_never_overflow_the_row() {
+        let row = Rect::new(0, 0, 25, 2);
+        let cells = place(row, &[1, 5, 1, 1]);
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|cell| cell.right() <= row.right()));
     }
 }
