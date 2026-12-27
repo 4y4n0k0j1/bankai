@@ -12,6 +12,8 @@ lofty = "0.24"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 souvlaki = { version = "0.8.3", default-features = false, features = ["use_zbus"] }
 landlock = "0.4"
+ureq = "3"
+serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"
