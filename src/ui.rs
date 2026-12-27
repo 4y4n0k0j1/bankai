@@ -12,7 +12,9 @@ use souvlaki::{MediaControlEvent, SeekDirection};
 
 use crate::art::{self, Cover};
 use crate::blade::Blade;
+use crate::lyrics::Lyrics;
 use crate::media::Media;
+use crate::picker::Picker;
 use crate::spectrum::Analyzer;
 
 const STEEL: Color = Color::Rgb(0xC9, 0xD1, 0xD9);
@@ -23,6 +25,10 @@ const ASH: Color = Color::Rgb(0x5C, 0x63, 0x70);
 
 const HILT: &str = "◢◤◢◤◢";
 const HILT_COLS: u16 = 18;
+const COVER_COLS: u16 = 24;
+const COVER_ROWS: u16 = 12;
+// Spectrum height when lyrics share the space
+const WAVE_ROWS: u16 = 10;
 const TICK: Duration = Duration::from_millis(33);
 const SEEK_STEP: Duration = Duration::from_secs(5);
 const VOLUME_STEP: f32 = 0.05;
@@ -62,18 +68,22 @@ impl Repeat {
     }
 }
 
+// Settings that carry over from one track to the next
 #[derive(Default)]
 pub struct Modes {
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub picker: Picker,
 }
 
 pub struct Track {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub format: String,
     pub position: String,
     pub cover: Option<Vec<u8>>,
+    pub lyrics: Lyrics,
     pub total: Option<Duration>,
 }
 
@@ -155,14 +165,19 @@ pub fn run(
 }
 
 fn handle_key(key: KeyEvent, player: &Player, modes: &mut Modes) -> Option<Action> {
+    // Raw mode swallows the usual interrupt, so handle it here
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return Some(Action::Quit);
+    }
+    // The open panel gets first pick of the keys
+    if modes.picker.is_open() && modes.picker.key(key.code) {
+        return None;
+    }
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
-        // Raw mode swallows the usual interrupt, so handle it here
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            return Some(Action::Quit);
-        }
         KeyCode::Char('n') => return Some(Action::Next),
         KeyCode::Char('p') => return Some(Action::Previous),
+        KeyCode::Tab => modes.picker.toggle(),
         KeyCode::Char('s') => modes.shuffle = !modes.shuffle,
         KeyCode::Char('r') => modes.repeat = modes.repeat.cycle(),
         KeyCode::Char(' ') if player.is_paused() => player.play(),
@@ -211,7 +226,7 @@ fn draw(
     analyzer: &mut Analyzer,
     pixels: bool,
     has_cover: bool,
-    modes: &Modes,
+    modes: &mut Modes,
 ) -> (Rect, Rect) {
     let state = if player.is_paused() {
         " sheathed "
@@ -232,8 +247,13 @@ fn draw(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let [info, spectrum, blade, times, keys] = Layout::vertical([
-        Constraint::Length(9),
+    let side = if modes.picker.is_open() { 35 } else { 0 };
+    let [main, panel] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Percentage(side)]).areas(inner);
+
+    let [info, middle, blade, times, keys] = Layout::vertical([
+        // One blank row above the cover
+        Constraint::Length(COVER_ROWS + 1),
         Constraint::Fill(1),
         // The pixel katana needs three rows, the text one needs one
         Constraint::Length(if pixels { 3 } else { 1 }),
@@ -241,10 +261,10 @@ fn draw(
         Constraint::Length(1),
     ])
     .horizontal_margin(2)
-    .areas(inner);
+    .areas(main);
 
     let [art, _, text] = Layout::horizontal([
-        Constraint::Length(if has_cover { 16 } else { 0 }),
+        Constraint::Length(if has_cover { COVER_COLS } else { 0 }),
         Constraint::Length(if has_cover { 2 } else { 0 }),
         Constraint::Fill(1),
     ])
@@ -257,6 +277,7 @@ fn draw(
     };
 
     let ash = Style::new().fg(ASH);
+    let steel = Style::new().fg(STEEL);
     let shuffle = if modes.shuffle { "on" } else { "off" };
     let status = format!(
         "{}  {}  shuffle {shuffle}  repeat {}",
@@ -266,21 +287,33 @@ fn draw(
     );
     let details = vec![
         Line::default(),
-        Line::styled(track.title.as_str(), Style::new().fg(STEEL).bold()),
-        Line::styled(track.artist.as_str(), Style::new().fg(STEEL)),
+        Line::styled(track.title.as_str(), steel.bold()),
+        Line::styled(track.artist.as_str(), steel),
+        Line::styled(track.album.as_str(), ash),
         Line::styled(status, ash),
     ];
     frame.render_widget(Paragraph::new(details), text);
 
     let position = player.get_pos();
+    let ratio = progress(position, track.total);
+
+    // Without lyrics the spectrum takes all the room
+    let wave_rows = if track.lyrics.is_empty() {
+        middle.height
+    } else {
+        WAVE_ROWS
+    };
+    let [words, spectrum] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(wave_rows)]).areas(middle);
+    let view = track.lyrics.view(position, ratio, words.height);
+    frame.render_widget(Paragraph::new(view).centered(), words);
+
     if !pixels {
-        let ratio = progress(position, track.total);
         let line = blade_line(usize::from(blade.width), ratio);
         frame.render_widget(Paragraph::new(line), blade);
     }
 
     let total = track.total.map_or("--:--".into(), clock);
-    let steel = Style::new().fg(STEEL);
     frame.render_widget(Paragraph::new(clock(position)).style(steel), times);
     frame.render_widget(Paragraph::new(total).style(steel).right_aligned(), times);
 
@@ -290,9 +323,13 @@ fn draw(
     } else {
         "sheathe"
     };
-    let hints = format!(
-        "space {action}  ←→ seek  ↑↓ vol {volume}%  n/p track  s shuffle  r repeat  q quit"
-    );
+    let hints = if modes.picker.is_open() {
+        "enter add  ← up  a add folder  space pause  n/p track  tab close".to_string()
+    } else {
+        format!(
+            "space {action}  tab files  ←→ seek  ↑↓ vol {volume}%  n/p  s shuffle  r repeat  q back"
+        )
+    };
     frame.render_widget(Paragraph::new(hints).style(ash), keys);
 
     // Start the spectrum after the handle
@@ -301,6 +338,10 @@ fn draw(
     // One bar per two columns leaves a gap between bars
     let levels = analyzer.levels(usize::from(wave.width.div_ceil(2)), !player.is_paused());
     draw_spectrum(frame, wave, levels);
+
+    if modes.picker.is_open() {
+        modes.picker.draw(frame, panel);
+    }
 
     (blade, art)
 }

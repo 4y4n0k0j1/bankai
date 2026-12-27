@@ -1,6 +1,9 @@
 mod art;
 mod blade;
+mod browser;
+mod lyrics;
 mod media;
+mod picker;
 mod sandbox;
 mod spectrum;
 mod ui;
@@ -16,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use lofty::file::TaggedFileExt;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
@@ -28,6 +31,7 @@ use ui::{Action, Repeat};
 
 const HEADER_LEN: u64 = 12;
 const MAX_QUEUE: usize = 10_000;
+const MAX_LYRICS: u64 = 256 * 1024;
 
 #[derive(Debug, PartialEq)]
 enum MediaKind {
@@ -40,7 +44,6 @@ enum MediaKind {
 }
 
 enum BankaiError {
-    Usage,
     Io(io::Error),
     NotRegularFile,
     Unsupported,
@@ -52,7 +55,6 @@ enum BankaiError {
 impl fmt::Display for BankaiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage => write!(f, "usage: bankai <file or folder>..."),
             Self::Io(err) => write!(f, "{err}"),
             Self::NotRegularFile => write!(f, "not a regular file"),
             Self::Unsupported => write!(f, "unsupported format"),
@@ -91,6 +93,8 @@ impl From<landlock::RulesetError> for BankaiError {
 struct Tags {
     title: Option<String>,
     artist: Option<String>,
+    album: Option<String>,
+    lyrics: Option<String>,
     cover: Option<Vec<u8>>,
 }
 
@@ -164,17 +168,33 @@ fn read_tags(file: &mut File) -> Tags {
     let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
         return Tags::default();
     };
+    let filled = |text: String| (!text.is_empty()).then_some(text);
     Tags {
-        title: tag.title().map(|t| clean(&t)).filter(|t| !t.is_empty()),
-        artist: tag.artist().map(|a| clean(&a)).filter(|a| !a.is_empty()),
+        title: tag.title().and_then(|t| filled(clean(&t))),
+        artist: tag.artist().and_then(|a| filled(clean(&a))),
+        album: tag.album().and_then(|a| filled(clean(&a))),
+        // Formats differ on which of the two keys holds the words
+        lyrics: tag
+            .get_string(ItemKey::Lyrics)
+            .or_else(|| tag.get_string(ItemKey::UnsyncLyrics))
+            .map(String::from),
         cover: tag.pictures().first().map(|p| p.data().to_vec()),
     }
+}
+
+// A .lrc file with the same name as the song
+fn sidecar_lyrics(path: &Path) -> Option<String> {
+    let file = path.with_extension("lrc");
+    let meta = fs::metadata(&file).ok()?;
+    // Regular and small, so a pipe or a huge file can't stall the player
+    (meta.is_file() && meta.len() <= MAX_LYRICS).then(|| fs::read_to_string(file).ok())?
 }
 
 fn display_title(path: &Path) -> String {
     clean(&path.file_stem().unwrap_or_default().to_string_lossy())
 }
 
+// An empty queue is fine and opens the browser
 fn collect_queue(args: impl Iterator<Item = OsString>) -> Result<Vec<PathBuf>, BankaiError> {
     let mut queue = Vec::new();
     for path in args.map(PathBuf::from) {
@@ -192,9 +212,6 @@ fn collect_queue(args: impl Iterator<Item = OsString>) -> Result<Vec<PathBuf>, B
         }
     }
     queue.truncate(MAX_QUEUE);
-    if queue.is_empty() {
-        return Err(BankaiError::Usage);
-    }
     Ok(queue)
 }
 
@@ -259,12 +276,16 @@ fn play_track(
     file.rewind()?;
     let source = Decoder::try_from(file)?;
 
+    // Your own .lrc file wins over whatever is in the tags
+    let words = sidecar_lyrics(path).or(tags.lyrics).unwrap_or_default();
     let track = ui::Track {
         title: tags.title.unwrap_or_else(|| display_title(path)),
         artist: tags.artist.unwrap_or_else(|| "unknown artist".into()),
+        album: tags.album.unwrap_or_default(),
         format: format!("{kind:?}").to_lowercase(),
         position,
         cover: tags.cover,
+        lyrics: lyrics::Lyrics::parse(&words),
         // Read now because the source is moved into the player below
         total: source.total_duration(),
     };
@@ -296,17 +317,28 @@ fn play_track(
 fn play_queue(
     terminal: &mut DefaultTerminal,
     session: &mut Session,
-    queue: &[PathBuf],
+    queue: &mut Vec<PathBuf>,
+    start: usize,
 ) -> Result<(), BankaiError> {
     // Shuffling rearranges these indices and leaves the queue itself alone
     let mut order: Vec<usize> = (0..queue.len()).collect();
-    let (mut at, mut shuffled) = (0, false);
+    let (mut at, mut shuffled) = (start, false);
     let (mut forward, mut paused) = (true, false);
     let mut failures = 0;
 
-    loop {
+    while at < queue.len() {
         let position = format!("{}/{}", at + 1, queue.len());
-        let action = match play_track(terminal, session, &queue[order[at]], position, paused) {
+        let result = play_track(terminal, session, &queue[order[at]], position, paused);
+
+        // Songs picked in the side panel join the end of the queue
+        for path in session.modes.picker.take_added() {
+            if queue.len() < MAX_QUEUE {
+                order.push(queue.len());
+                queue.push(path);
+            }
+        }
+
+        let action = match result {
             Ok(Action::Quit) => return Ok(()),
             Ok(action) => {
                 forward = action != Action::Previous;
@@ -343,13 +375,38 @@ fn play_queue(
         at = next;
         paused |= wait;
     }
+    Ok(())
+}
+
+// Switches between playing and browsing until the user quits the browser
+fn app(
+    terminal: &mut DefaultTerminal,
+    session: &mut Session,
+    queue: Vec<PathBuf>,
+) -> io::Result<()> {
+    let mut browser = browser::Browser::new();
+    let mut next = (!queue.is_empty()).then_some((queue, 0));
+    loop {
+        if let Some((mut queue, start)) = next {
+            if let Err(err) = play_queue(terminal, session, &mut queue, start) {
+                browser.status = err.to_string();
+            }
+        }
+        next = browser.run(terminal)?;
+        if next.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 fn run() -> Result<(), BankaiError> {
     let queue = collect_queue(env::args_os().skip(1))?;
+    let config = browser::config_dir();
+    // Must exist before locking, since rules can only point at real paths
+    fs::create_dir_all(&config)?;
 
     // Must come before any thread or ffmpeg process starts, so they inherit it
-    if !sandbox::lock(&queue)? {
+    if !sandbox::lock(&queue, &config)? {
         eprintln!("bankai: this kernel has no Landlock, running unsandboxed");
     }
 
@@ -369,10 +426,10 @@ fn run() -> Result<(), BankaiError> {
         io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    let result = play_queue(&mut terminal, &mut session, &queue);
+    let result = app(&mut terminal, &mut session, queue);
     let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
     ratatui::restore();
-    result
+    result.map_err(BankaiError::from)
 }
 
 fn main() -> ExitCode {
