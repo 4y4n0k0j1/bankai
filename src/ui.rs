@@ -248,7 +248,7 @@ fn seek(player: &Player, target: Duration) {
 }
 
 // Each button's picture, key, and whether it shows bright
-fn buttons(player: &Player, modes: &Modes) -> [(Icon, String, bool); 9] {
+fn buttons(player: &Player, modes: &Modes) -> [(Icon, String, bool); 11] {
     let volume = (player.volume() * 100.0).round();
     // Shows what space will do next
     let play = if player.is_paused() {
@@ -265,11 +265,13 @@ fn buttons(player: &Player, modes: &Modes) -> [(Icon, String, bool); 9] {
         (Icon::Previous, "p".into(), true),
         (play, "space".into(), true),
         (Icon::Next, "n".into(), true),
+        (Icon::Seek, "←→".into(), true),
         (Icon::Shuffle, "s".into(), modes.shuffle),
         (repeat, "r".into(), modes.repeat != Repeat::Off),
         (Icon::VolumeDown, "↓".into(), true),
         (Icon::VolumeUp, format!("↑ {volume}%"), true),
         (Icon::Mute, "m".into(), modes.muted.is_some()),
+        (Icon::Files, "tab".into(), true),
         (Icon::Back, "q".into(), true),
     ]
 }
@@ -304,6 +306,7 @@ fn draw_buttons(frame: &mut Frame, row: Rect, player: &Player, modes: &Modes) ->
         .into_iter()
         .zip(buttons)
         .map(|(cell, (icon, key, lit))| {
+            // Same row as the icon, one column to its right
             let text = Rect::new(
                 cell.x + ICON_COLS + 1,
                 cell.y,
@@ -359,8 +362,7 @@ fn draw(
         // The pixel katana needs three rows, the text one needs one
         Constraint::Length(if pixels { 3 } else { 1 }),
         Constraint::Length(2),
-        // Icons are two rows tall
-        Constraint::Length(if pixels { ICON_ROWS } else { 1 }),
+        Constraint::Length(1),
     ])
     .horizontal_margin(2)
     .areas(main);
@@ -412,23 +414,21 @@ fn draw(
     frame.render_widget(Paragraph::new(clock(position)).style(steel), times);
     frame.render_widget(Paragraph::new(total).style(steel).right_aligned(), times);
 
-    // The second line of the clock row carries the panel's keys
-    let help = if modes.picker.is_open() {
-        "enter add  ← up  a add folder  w save  tab close"
-    } else {
-        "tab files  ←→ seek"
-    };
-    let help_line = Rect {
-        y: times.y + 1,
-        height: times.height.saturating_sub(1),
-        ..times
-    };
-    frame.render_widget(Paragraph::new(help).style(ash).centered(), help_line);
+    // The panel has its own keys, shown only while it is open
+    if modes.picker.is_open() {
+        let help_line = Rect {
+            y: times.y + 1,
+            height: times.height.saturating_sub(1),
+            ..times
+        };
+        let help = "enter add  ← up  a add folder  w save  tab close";
+        frame.render_widget(Paragraph::new(help).style(ash).centered(), help_line);
+    }
 
     let icons = if pixels {
         draw_buttons(frame, keys, player, modes)
     } else {
-        let text = "space play  p/n track  s shuffle  r repeat  m mute  q back";
+        let text = "space play  p/n track  tab files  s shuffle  r repeat  m mute  q back";
         frame.render_widget(Paragraph::new(text).style(ash), keys);
         Vec::new()
     };
@@ -516,7 +516,7 @@ mod tests {
     fn buttons_never_overflow_the_row() {
         let row = Rect::new(0, 0, 25, 2);
         let cells = place(row, &[1, 5, 1, 1]);
-        assert_eq!(cells.len(), 2);
+        assert_eq!(cells.len(), 3);
         assert!(cells.iter().all(|cell| cell.right() <= row.right()));
     }
 }

@@ -5,16 +5,18 @@ use ratatui::{crossterm::terminal::window_size, layout::Rect};
 
 use crate::blade::send;
 
-pub const ICON_COLS: u16 = 4;
-pub const ICON_ROWS: u16 = 2;
+// One text row tall, so each key name sits on the same line as its icon
+pub const ICON_COLS: u16 = 2;
+pub const ICON_ROWS: u16 = 1;
 // Kitty image ids from here up belong to the icons
 const FIRST_ID: usize = 20;
 // How much of its strength a switched-off icon keeps
-const DIM: f32 = 0.35;
+const DIM: f32 = 0.4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Icon {
     Back,
+    Files,
     Mute,
     Next,
     Pause,
@@ -22,6 +24,7 @@ pub enum Icon {
     Previous,
     Repeat,
     RepeatOnce,
+    Seek,
     Shuffle,
     VolumeDown,
     VolumeUp,
@@ -32,6 +35,7 @@ impl Icon {
     fn bytes(self) -> &'static [u8] {
         match self {
             Self::Back => include_bytes!("../../assets/back.png"),
+            Self::Files => include_bytes!("../../assets/files.png"),
             Self::Mute => include_bytes!("../../assets/mute.png"),
             Self::Next => include_bytes!("../../assets/next.png"),
             Self::Pause => include_bytes!("../../assets/pause.png"),
@@ -39,6 +43,7 @@ impl Icon {
             Self::Previous => include_bytes!("../../assets/previous.png"),
             Self::Repeat => include_bytes!("../../assets/repeat.png"),
             Self::RepeatOnce => include_bytes!("../../assets/repeat_once.png"),
+            Self::Seek => include_bytes!("../../assets/seek.png"),
             Self::Shuffle => include_bytes!("../../assets/shuffle.png"),
             Self::VolumeDown => include_bytes!("../../assets/volume_down.png"),
             Self::VolumeUp => include_bytes!("../../assets/volume_up.png"),
@@ -119,8 +124,8 @@ mod tests {
     fn every_icon_decodes() {
         use Icon::*;
         for icon in [
-            Back, Mute, Next, Pause, Play, Previous, Repeat, RepeatOnce, Shuffle, VolumeDown,
-            VolumeUp,
+            Back, Files, Mute, Next, Pause, Play, Previous, Repeat, RepeatOnce, Seek, Shuffle,
+            VolumeDown, VolumeUp,
         ] {
             assert!(image::load_from_memory(icon.bytes()).is_ok(), "{icon:?}");
         }
